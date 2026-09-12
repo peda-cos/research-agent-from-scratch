@@ -8,11 +8,13 @@ testability.  Everything here is standard library so the demo is portable.
 
 from __future__ import annotations
 
+import bisect
 import hashlib
 import math
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from typing import Protocol
 
 
 class HypothesisParseError(ValueError):
@@ -169,3 +171,220 @@ def passes_novelty(novelty: float, threshold: float) -> bool:
     """Return True only when novelty is strictly above the threshold."""
 
     return novelty > threshold
+
+
+@dataclass(frozen=True, slots=True)
+class GeneratorConfig:
+    """Tunable sampler, filter, and ranking settings."""
+
+    n_passes: int = 6
+    t_min: float = 0.2
+    t_max: float = 1.2
+    novelty_threshold: float = 0.25
+    w_novelty: float = 0.4
+    w_specificity: float = 0.3
+    w_testability: float = 0.3
+    specificity_target: int = 3
+    embedding_dimensions: int = 256
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.n_passes, int) or self.n_passes < 1:
+            raise ValueError("n_passes must be an integer of at least 1")
+
+        for name in ("t_min", "t_max", "novelty_threshold",
+                     "w_novelty", "w_specificity", "w_testability"):
+            value = getattr(self, name)
+            if not math.isfinite(value):
+                raise ValueError(f"{name} must be finite")
+        if self.t_min < 0.0:
+            raise ValueError("t_min must be non-negative")
+        if self.t_max < self.t_min:
+            raise ValueError("t_max must be greater than or equal to t_min")
+        if not 0.0 <= self.novelty_threshold <= 1.0:
+            raise ValueError("novelty_threshold must be in [0, 1]")
+
+        weights = (self.w_novelty, self.w_specificity, self.w_testability)
+        if any(weight < 0.0 for weight in weights):
+            raise ValueError("rank weights must be non-negative")
+        if not any(weight > 0.0 for weight in weights):
+            raise ValueError("at least one rank weight must be positive")
+
+        if not isinstance(self.specificity_target, int) or self.specificity_target < 1:
+            raise ValueError("specificity_target must be an integer of at least 1")
+        if not isinstance(self.embedding_dimensions, int) or self.embedding_dimensions < 1:
+            raise ValueError("embedding_dimensions must be an integer of at least 1")
+
+    def schedule(self) -> tuple[float, ...]:
+        """Return n_passes evenly spaced temperatures from t_min to t_max."""
+
+        if self.n_passes == 1:
+            return (self.t_min,)
+        step = (self.t_max - self.t_min) / (self.n_passes - 1)
+        values = [self.t_min + index * step for index in range(self.n_passes - 1)]
+        values.append(self.t_max)
+        return tuple(values)
+
+
+class LLM(Protocol):
+    """Minimal sampler contract; MockLLM and real-provider adapters implement it."""
+
+    def sample(self, prompt: str, temperature: float, seed: int) -> str:
+        """Return scripted or provider-generated text for one pass."""
+        ...
+
+
+MOCK_T_MIN = 0.2
+MOCK_T_MAX = 1.2
+TEMPERATURE_BOUNDARIES = (0.3, 0.5, 0.7, 0.9, 1.1)
+MOCK_FALLBACK = "No tagged hypothesis is scripted for this prompt."
+
+
+class MockLLM:
+    """Deterministic scripted sampler keyed by prompt signature and temperature band."""
+
+    def __init__(
+        self,
+        responses: Mapping[tuple[str, int], Sequence[str]],
+    ) -> None:
+        self._responses: dict[tuple[str, int], tuple[str, ...]] = {}
+        for key, value in responses.items():
+            variants = (value,) if isinstance(value, str) else tuple(value)
+            if not variants or not all(isinstance(item, str) for item in variants):
+                raise ValueError(f"responses for {key!r} must be non-empty strings")
+            self._responses[key] = variants
+
+    @staticmethod
+    def prompt_signature(prompt: str) -> str:
+        """Canonicalise a prompt for table lookup."""
+
+        return " ".join(prompt.lower().split())
+
+    @staticmethod
+    def temperature_bucket(temperature: float) -> int:
+        """Map a temperature to one of six half-open bands."""
+
+        if not math.isfinite(temperature):
+            raise ValueError("temperature must be finite")
+        return bisect.bisect_right(TEMPERATURE_BOUNDARIES, temperature)
+
+    def sample(self, prompt: str, temperature: float, seed: int) -> str:
+        """Return one scripted response, a fallback, or the low-temperature parrot."""
+
+        if not math.isfinite(temperature):
+            raise ValueError("temperature must be finite")
+        if temperature < MOCK_T_MIN:
+            return prompt
+        if temperature > MOCK_T_MAX:
+            return f"OFF-TOPIC DRAFT: {prompt}"
+
+        key = (self.prompt_signature(prompt), self.temperature_bucket(temperature))
+        variants = self._responses.get(key)
+        if not variants:
+            return MOCK_FALLBACK
+        return variants[seed % len(variants)]
+
+
+DEMO_PROMPT = (
+    "Does retrieval augmentation reduce unsupported claims in small language models?"
+)
+
+
+def _tagged_response(
+    claim: str,
+    variables: str,
+    metric: str,
+    baseline: str | None = None,
+) -> str:
+    lines = [f"CLAIM: {claim}", f"VARIABLES: {variables}", f"METRIC: {metric}"]
+    if baseline is not None:
+        lines.append(f"BASELINE: {baseline}")
+    return "\n".join(lines)
+
+
+def demo_table() -> dict[tuple[str, int], tuple[str, ...]]:
+    """Build the six-band, two-variant scripted fixture used by the demo."""
+
+    signature = MockLLM.prompt_signature(DEMO_PROMPT)
+    duplicate_0 = _tagged_response(
+        "Few-shot retrieval demonstrations reduce factual errors in small language "
+        "models more than increasing model size.",
+        "retrieval_examples, model_scale, task_format",
+        "factual_error_rate",
+        "scaling-law-baseline-2024",
+    )
+    duplicate_1 = _tagged_response(
+        "Sentence-level retrieval granularity improves attribution precision "
+        "compared with document-level retrieval in multi-hop question answering.",
+        "retrieval_granularity, hop_count, answer_span",
+        "attribution_precision",
+        "multihop-rag-2023",
+    )
+
+    return {
+        (signature, 0): (
+            _tagged_response(
+                "Retrieval augmentation lowers the unsupported-claim rate of "
+                "one-billion-parameter language models by at least twenty percent "
+                "on open-domain question answering.",
+                "model_scale, retrieval_corpus, question_domain, answer_length",
+                "unsupported_claim_rate",
+                "atlas-2023-closed-book",
+            ),
+            _tagged_response(
+                "Constraining a small language model to quote retrieved passages "
+                "reduces hallucinated citations in literature reviews.",
+                "decoding_constraint, retrieval_depth, review_topic",
+                "citation_support_rate",
+                "survey-agent-2024",
+            ),
+        ),
+        (signature, 1): (duplicate_0, duplicate_1),
+        (signature, 2): (
+            _tagged_response(
+                "Prompting for uncertainty before answering cuts confident errors "
+                "in medical question answering without lowering coverage.",
+                "uncertainty_prompt, coverage_threshold, specialty",
+                "confident_error_rate",
+                "medqa-calibration-2024",
+            ),
+            _tagged_response(
+                "Retrieval noise raises abstention rates more than it lowers "
+                "answer accuracy for compact language models.",
+                "noise_ratio, abstention_policy",
+                "abstention_rate",
+                "noisy-rag-2024",
+            ),
+        ),
+        (signature, 3): (
+            _tagged_response(
+                "Chunk overlap above twenty percent increases duplicate evidence "
+                "and reduces answer diversity.",
+                "chunk_overlap, evidence_diversity, corpus_size",
+                "evidence_duplication_rate",
+            ),
+            _tagged_response(
+                "Reranking retrieved passages with a cross-encoder improves "
+                "small-model factuality only when first-stage recall exceeds "
+                "eighty percent.",
+                "reranker_type, first_stage_recall, candidate_depth",
+                "factuality_score",
+                "two-stage-rag-2024",
+            ),
+        ),
+        (signature, 4): (duplicate_0, duplicate_1),
+        (signature, 5): (
+            _tagged_response(
+                "Retrieval augmentation should be disabled for questions whose "
+                "answers are stable across paraphrases.",
+                "paraphrase_stability, retrieval_trigger, model_scale",
+                "unnecessary_retrieval_rate",
+                "adaptive-rag-2024",
+            ),
+            _tagged_response(
+                "Small language models trust retrieved passages less when those "
+                "passages contradict their parametric memory.",
+                "contradiction_type, passage_count",
+                "trust_calibration_error",
+            ),
+        ),
+    }
