@@ -8,11 +8,12 @@ testability.  Everything here is standard library so the demo is portable.
 
 from __future__ import annotations
 
+import argparse
 import bisect
 import hashlib
 import math
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -388,3 +389,172 @@ def demo_table() -> dict[tuple[str, int], tuple[str, ...]]:
             ),
         ),
     }
+
+
+def specificity_score(variables: Sequence[str], target: int) -> float:
+    """Score the count of unique concrete variables against a target count."""
+
+    if target < 1:
+        raise ValueError("target must be at least 1")
+    return min(len(set(variables)) / target, 1.0)
+
+
+def testability_score(metric: str, baseline_ref: str | None) -> float:
+    """Reward a measurable metric and, even more, an explicit comparison baseline."""
+
+    if metric and baseline_ref:
+        return 1.0
+    if metric:
+        return 0.5
+    return 0.0
+
+
+def rank_score(
+    novelty: float,
+    specificity: float,
+    testability: float,
+    config: GeneratorConfig,
+) -> float:
+    """Blend the three rank components using configured weights."""
+
+    return (
+        config.w_novelty * novelty
+        + config.w_specificity * specificity
+        + config.w_testability * testability
+    )
+
+
+def sort_queue(hypotheses: Iterable[Hypothesis]) -> list[Hypothesis]:
+    """Sort by descending rank score, resolving ties by ascending survivor id."""
+
+    return sorted(hypotheses, key=lambda hypothesis: (-hypothesis.rank_score, hypothesis.id))
+
+
+class HypothesisGenerator:
+    """Run the sampler/filter/rank loop and expose the last run's accounting."""
+
+    def __init__(
+        self,
+        config: GeneratorConfig | None = None,
+        llm: LLM | None = None,
+        seed: int = 7,
+    ) -> None:
+        self.config = config or GeneratorConfig()
+        self.llm = llm or MockLLM(demo_table())
+        self.seed = seed
+        self.last_report: GenerationReport | None = None
+
+    def run(self, seed_prompt: str) -> list[Hypothesis]:
+        """Generate, filter, and rank a fresh hypothesis queue."""
+
+        if not seed_prompt.strip():
+            raise ValueError("seed_prompt must not be empty")
+
+        temperatures = self.config.schedule()
+        survivors: list[tuple[Hypothesis, tuple[float, ...]]] = []
+        parse_failures = 0
+        parsed = 0
+        duplicates_rejected = 0
+
+        for pass_index, temperature in enumerate(temperatures, start=1):
+            try:
+                draft = parse_response(
+                    self.llm.sample(seed_prompt, temperature, self.seed)
+                )
+            except HypothesisParseError:
+                parse_failures += 1
+                continue
+
+            parsed += 1
+            embedding = embed(draft.text, self.config.embedding_dimensions)
+            novelty = nearest_novelty(
+                embedding,
+                [prior_embedding for _, prior_embedding in survivors],
+            )
+            if not passes_novelty(novelty, self.config.novelty_threshold):
+                duplicates_rejected += 1
+                continue
+
+            specificity = specificity_score(
+                draft.variables,
+                self.config.specificity_target,
+            )
+            testability = testability_score(draft.metric, draft.baseline_ref)
+            score = rank_score(novelty, specificity, testability, self.config)
+            hypothesis = Hypothesis(
+                id=len(survivors) + 1,
+                text=draft.text,
+                variables=draft.variables,
+                metric=draft.metric,
+                baseline_ref=draft.baseline_ref,
+                draft_pass=pass_index,
+                temperature=temperature,
+                novelty_score=novelty,
+                rank_score=score,
+            )
+            survivors.append((hypothesis, embedding))
+
+        queue = sort_queue(hypothesis for hypothesis, _ in survivors)
+        self.last_report = GenerationReport(
+            seed_prompt=seed_prompt,
+            seed=self.seed,
+            temperatures=temperatures,
+            drafts=len(temperatures),
+            parsed=parsed,
+            parse_failures=parse_failures,
+            duplicates_rejected=duplicates_rejected,
+            accepted=len(queue),
+        )
+        return queue
+
+
+def demo(
+    seed: int = 7,
+    config: GeneratorConfig | None = None,
+) -> tuple[list[Hypothesis], GenerationReport]:
+    """Run the deterministic demo and return its queue and accounting."""
+
+    generator = HypothesisGenerator(config=config, seed=seed)
+    queue = generator.run(DEMO_PROMPT)
+    report = generator.last_report
+    if report is None:
+        raise RuntimeError("generator run did not produce a report")
+    return queue, report
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Print the deterministic demo queue."""
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--seed", type=int, default=7, help="sampler variant seed")
+    args = parser.parse_args(argv)
+
+    queue, report = demo(seed=args.seed)
+    schedule = ", ".join(f"{temperature:.2f}" for temperature in report.temperatures)
+    print(f"Seed prompt: {report.seed_prompt}")
+    print(f"Seed: {report.seed}")
+    print(f"Temperature schedule: {schedule}")
+    print(
+        f"Drafts: {report.drafts} | parsed: {report.parsed} | "
+        f"duplicates rejected: {report.duplicates_rejected} | "
+        f"parse failures: {report.parse_failures} | accepted: {report.accepted}"
+    )
+
+    if not queue:
+        print("Queue empty: no draft survived parsing and novelty filtering.")
+        return 0
+
+    for hypothesis in queue:
+        baseline = hypothesis.baseline_ref or "none"
+        print(
+            f"#{hypothesis.id} rank={hypothesis.rank_score:.3f} "
+            f"novelty={hypothesis.novelty_score:.3f} "
+            f"T={hypothesis.temperature:.2f} vars={len(hypothesis.variables)} "
+            f"metric={hypothesis.metric} baseline={baseline}"
+        )
+        print(f"   {hypothesis.text}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
