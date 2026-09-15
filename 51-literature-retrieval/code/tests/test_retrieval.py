@@ -1,16 +1,18 @@
 from __future__ import annotations
 
-import re
+import math
 import unittest
 from collections import Counter
 from collections.abc import Sequence
 
 from code.main import (
     ArxivMockClient,
+    BM25Index,
     Paper,
     SemanticScholarMockClient,
     build_corpus,
     load_corpus,
+    tokenize,
 )
 
 
@@ -46,7 +48,7 @@ class _ListClient:
 
 
 def _tokens(text: str) -> set[str]:
-    return set(re.findall(r"[^\W_]+", text.lower()))
+    return set(tokenize(text))
 
 
 class CorpusTests(unittest.TestCase):
@@ -134,3 +136,35 @@ class CorpusTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BM25Tests(unittest.TestCase):
+    def test_tokenizer(self) -> None:
+        self.assertEqual(tokenize("Low-Rank, Adapters!"), ["low", "rank", "adapters"])
+        self.assertEqual(tokenize("a_b c9"), ["a", "b", "c9"])
+        self.assertEqual(tokenize(""), [])
+
+    def test_bm25_matches_hand_computed_scores(self) -> None:
+        index = BM25Index(
+            [
+                paper("d1", "alpha beta beta"),
+                paper("d2", "alpha gamma"),
+                paper("d3", "delta", title="alpha"),
+            ]
+        )
+        self.assertEqual(index.n_docs, 3)
+        self.assertEqual(index.avgdl, 2.0)
+        self.assertEqual(index.doc_freq["alpha"], 2)
+
+        idf = math.log(1.6)
+        tf_d1 = 2.5 / (1.0 + 1.5 * (0.25 + 0.75 * 3.0 / 2.0))
+        tf_d2 = 2.5 / (1.0 + 1.5 * (0.25 + 0.75 * 2.0 / 2.0))
+        scores = dict(index.search("alpha"))
+        self.assertAlmostEqual(scores["d1"], idf * tf_d1)
+        self.assertAlmostEqual(scores["d2"], idf * tf_d2)
+        self.assertGreater(scores["d2"], scores["d1"])
+        self.assertNotIn("d3", scores)
+
+        self.assertEqual(index.search("unknown"), [])
+        self.assertEqual(index.search(""), [])
+        self.assertEqual(BM25Index([]).search("alpha"), [])

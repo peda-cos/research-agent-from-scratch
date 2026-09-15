@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import math
+import re
+from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Protocol
@@ -774,3 +777,61 @@ def load_corpus(arxiv_client: CorpusClient, s2_client: CorpusClient) -> list[Pap
             )
         )
     return papers
+
+
+def tokenize(text: str) -> list[str]:
+    """Lowercase and split on non-alphanumeric characters; no stemming."""
+    return re.findall(r"[^\W_]+", text.lower())
+
+
+class BM25Index:
+    """Okapi BM25 over paper abstracts using plain dictionaries."""
+
+    def __init__(
+        self, papers: Iterable[Paper], k1: float = 1.5, b: float = 0.75
+    ) -> None:
+        if not math.isfinite(k1) or k1 < 0:
+            raise ValueError("k1 must be finite and non-negative")
+        if not math.isfinite(b) or not 0.0 <= b <= 1.0:
+            raise ValueError("b must be finite and between 0 and 1")
+
+        self.k1 = k1
+        self.b = b
+        self.n_docs = 0
+        self.doc_freq: dict[str, int] = {}
+        self.postings: dict[str, list[tuple[str, int]]] = {}
+        self.doc_lengths: dict[str, int] = {}
+
+        for paper in papers:
+            tokens = tokenize(paper.abstract)
+            self.n_docs += 1
+            self.doc_lengths[paper.id] = len(tokens)
+            counts = Counter(tokens)
+            for term, count in counts.items():
+                self.doc_freq[term] = self.doc_freq.get(term, 0) + 1
+                self.postings.setdefault(term, []).append((paper.id, count))
+
+        self.avgdl = (
+            math.fsum(self.doc_lengths.values()) / self.n_docs if self.n_docs else 0.0
+        )
+
+    def search(self, query: str) -> list[tuple[str, float]]:
+        if self.n_docs == 0 or self.avgdl == 0.0:
+            return []
+
+        query_terms = list(dict.fromkeys(tokenize(query)))
+        scores: dict[str, float] = {}
+        for term in query_terms:
+            df = self.doc_freq.get(term, 0)
+            if df == 0:
+                continue
+            idf = math.log((self.n_docs - df + 0.5) / (df + 0.5) + 1.0)
+            for paper_id, term_count in self.postings[term]:
+                doc_length = self.doc_lengths[paper_id]
+                denominator = term_count + self.k1 * (
+                    1.0 - self.b + self.b * doc_length / self.avgdl
+                )
+                tf_norm = term_count * (self.k1 + 1.0) / denominator
+                scores[paper_id] = scores.get(paper_id, 0.0) + idf * tf_norm
+
+        return sorted(scores.items(), key=lambda item: (-item[1], item[0]))
