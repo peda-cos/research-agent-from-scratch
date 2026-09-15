@@ -8,6 +8,7 @@ from collections.abc import Sequence
 from code.main import (
     ArxivMockClient,
     BM25Index,
+    CitationGraph,
     Paper,
     SemanticScholarMockClient,
     build_corpus,
@@ -168,3 +169,31 @@ class BM25Tests(unittest.TestCase):
         self.assertEqual(index.search("unknown"), [])
         self.assertEqual(index.search(""), [])
         self.assertEqual(BM25Index([]).search("alpha"), [])
+
+
+class CitationGraphTests(unittest.TestCase):
+    def test_forward_and_backward_expansion(self) -> None:
+        graph = CitationGraph(
+            [
+                paper("p1", "alpha", references=["p2"]),
+                paper("p2", "beta"),
+                paper("p3", "gamma", references=["p1"]),
+            ]
+        )
+        self.assertEqual(graph.expand({"p1"}, 1), {"p1": 0, "p2": 1, "p3": 1})
+
+    def test_hop_cap_and_unknown_ids(self) -> None:
+        graph = CitationGraph(
+            [
+                paper("p1", "alpha", references=["p2", "missing"]),
+                paper("p2", "beta", references=["p3"]),
+                paper("p3", "gamma", references=["p4"]),
+                paper("p4", "delta"),
+            ]
+        )
+        self.assertEqual(graph.expand({"p1"}, 0), {"p1": 0})
+        self.assertEqual(graph.expand({"p1"}, 1), {"p1": 0, "p2": 1})
+        self.assertEqual(graph.expand({"p1"}, 2), {"p1": 0, "p2": 1, "p3": 2})
+        self.assertEqual(graph.expand({"ghost"}, 2), {})
+        with self.assertRaises(ValueError):
+            graph.expand({"p1"}, -1)

@@ -835,3 +835,47 @@ class BM25Index:
                 scores[paper_id] = scores.get(paper_id, 0.0) + idf * tf_norm
 
         return sorted(scores.items(), key=lambda item: (-item[1], item[0]))
+
+
+class CitationGraph:
+    """Directed citation graph built from both references and citations."""
+
+    def __init__(self, papers: Iterable[Paper]) -> None:
+        paper_list = list(papers)
+        self._ids = {paper.id for paper in paper_list}
+        self._forward: dict[str, set[str]] = {paper_id: set() for paper_id in self._ids}
+        self._backward: dict[str, set[str]] = {paper_id: set() for paper_id in self._ids}
+
+        for paper in paper_list:
+            for reference in paper.references:
+                if reference in self._ids and reference != paper.id:
+                    self._forward[paper.id].add(reference)
+                    self._backward[reference].add(paper.id)
+            for citation in paper.citations:
+                if citation in self._ids and citation != paper.id:
+                    self._backward[paper.id].add(citation)
+                    self._forward[citation].add(paper.id)
+
+    def expand(self, seed_ids: Iterable[str], max_hops: int) -> dict[str, int]:
+        if max_hops < 0:
+            raise ValueError("max_hops must be non-negative")
+
+        distances: dict[str, int] = {}
+        for paper_id in sorted(set(seed_ids)):
+            if paper_id in self._ids:
+                distances[paper_id] = 0
+
+        frontier = sorted(distances)
+        for hop in range(1, max_hops + 1):
+            next_frontier: set[str] = set()
+            for paper_id in frontier:
+                neighbors = self._forward[paper_id] | self._backward[paper_id]
+                for neighbor in sorted(neighbors):
+                    if neighbor not in distances:
+                        distances[neighbor] = hop
+                        next_frontier.add(neighbor)
+            if not next_frontier:
+                break
+            frontier = sorted(next_frontier)
+
+        return dict(sorted(distances.items()))
