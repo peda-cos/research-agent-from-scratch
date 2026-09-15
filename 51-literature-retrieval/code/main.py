@@ -879,3 +879,141 @@ class CitationGraph:
             frontier = sorted(next_frontier)
 
         return dict(sorted(distances.items()))
+
+
+GRAPH_SCORES: tuple[float, ...] = (1.0, 0.6, 0.3)
+
+
+@dataclass(frozen=True, slots=True)
+class RetrievalConfig:
+    k1: float = 1.5
+    b: float = 0.75
+    max_hops: int = 2
+    seed_k: int = 5
+    w_bm25: float = 0.5
+    w_graph: float = 0.3
+    w_recency: float = 0.2
+
+    def __post_init__(self) -> None:
+        if not math.isfinite(self.k1) or self.k1 < 0:
+            raise ValueError("k1 must be finite and non-negative")
+        if not math.isfinite(self.b) or not 0.0 <= self.b <= 1.0:
+            raise ValueError("b must be finite and between 0 and 1")
+        if isinstance(self.max_hops, bool) or not isinstance(self.max_hops, int):
+            raise ValueError("max_hops must be an integer between 0 and 2")
+        if not 0 <= self.max_hops <= 2:
+            raise ValueError("max_hops must be between 0 and 2")
+        if isinstance(self.seed_k, bool) or not isinstance(self.seed_k, int) or self.seed_k < 1:
+            raise ValueError("seed_k must be a positive integer")
+
+        weights = (self.w_bm25, self.w_graph, self.w_recency)
+        if any(not math.isfinite(weight) or weight < 0 for weight in weights):
+            raise ValueError("weights must be finite and non-negative")
+        if math.fsum(weights) <= 0:
+            raise ValueError("weights must have a positive sum")
+
+
+@dataclass(slots=True)
+class ScoredPaper:
+    paper: Paper
+    bm25_score: float
+    bm25_score_norm: float
+    graph_distance: int
+    graph_score: float
+    recency_score: float
+    final_score: float
+
+
+@dataclass(slots=True)
+class RetrievalMetrics:
+    hit_count: int
+    average_score: float
+    top_score: float
+    wall_time_ms: float
+
+
+@dataclass(slots=True)
+class RetrievalResult:
+    query: str
+    hits: list[ScoredPaper]
+    metrics: RetrievalMetrics
+
+
+class RetrievalClient:
+    """Own both retrieval passes, merge, and ranking."""
+
+    def __init__(
+        self,
+        arxiv_client: CorpusClient,
+        s2_client: CorpusClient,
+        config: RetrievalConfig | None = None,
+    ) -> None:
+        self.config = config if config is not None else RetrievalConfig()
+        self.papers = load_corpus(arxiv_client, s2_client)
+        self._by_id = {paper.id: paper for paper in self.papers}
+        self._index = BM25Index(self.papers, self.config.k1, self.config.b)
+        self._graph = CitationGraph(self.papers)
+        self._min_year = min((paper.year for paper in self.papers), default=0)
+        self._max_year = max((paper.year for paper in self.papers), default=0)
+
+    def retrieve(self, query: str) -> RetrievalResult:
+        started = time.perf_counter()
+        lexical = self._index.search(query)
+        if not lexical:
+            elapsed = (time.perf_counter() - started) * 1000.0
+            return RetrievalResult(
+                query=query,
+                hits=[],
+                metrics=RetrievalMetrics(0, 0.0, 0.0, elapsed),
+            )
+
+        lexical_scores = dict(lexical)
+        seeds = [paper_id for paper_id, _ in lexical[: self.config.seed_k]]
+        distances = self._graph.expand(seeds, self.config.max_hops)
+
+        merged_ids = set(lexical_scores)
+        for paper_id, distance in distances.items():
+            if 1 <= distance <= self.config.max_hops:
+                merged_ids.add(paper_id)
+
+        max_bm25 = max(lexical_scores.values())
+        year_span = self._max_year - self._min_year
+        hits: list[ScoredPaper] = []
+        for paper_id in merged_ids:
+            paper = self._by_id[paper_id]
+            bm25_score = lexical_scores.get(paper_id, 0.0)
+            graph_distance = 0 if paper_id in lexical_scores else distances[paper_id]
+            graph_score = GRAPH_SCORES[graph_distance]
+            bm25_score_norm = bm25_score / max_bm25
+            recency_score = (
+                0.0
+                if year_span == 0
+                else (paper.year - self._min_year) / year_span
+            )
+            final_score = (
+                self.config.w_bm25 * bm25_score_norm
+                + self.config.w_graph * graph_score
+                + self.config.w_recency * recency_score
+            )
+            hits.append(
+                ScoredPaper(
+                    paper=paper,
+                    bm25_score=bm25_score,
+                    bm25_score_norm=bm25_score_norm,
+                    graph_distance=graph_distance,
+                    graph_score=graph_score,
+                    recency_score=recency_score,
+                    final_score=final_score,
+                )
+            )
+
+        hits.sort(key=lambda hit: (-hit.final_score, hit.paper.id))
+        elapsed = (time.perf_counter() - started) * 1000.0
+        hit_count = len(hits)
+        average_score = math.fsum(hit.final_score for hit in hits) / hit_count
+        top_score = hits[0].final_score if hits else 0.0
+        return RetrievalResult(
+            query=query,
+            hits=hits,
+            metrics=RetrievalMetrics(hit_count, average_score, top_score, elapsed),
+        )

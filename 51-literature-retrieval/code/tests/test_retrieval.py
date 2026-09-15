@@ -10,6 +10,8 @@ from code.main import (
     BM25Index,
     CitationGraph,
     Paper,
+    RetrievalClient,
+    RetrievalConfig,
     SemanticScholarMockClient,
     build_corpus,
     load_corpus,
@@ -197,3 +199,119 @@ class CitationGraphTests(unittest.TestCase):
         self.assertEqual(graph.expand({"ghost"}, 2), {})
         with self.assertRaises(ValueError):
             graph.expand({"p1"}, -1)
+
+
+def clients_for(papers: Sequence[Paper]) -> tuple[_ListClient, _ListClient]:
+    arxiv_records: list[dict[str, object]] = []
+    s2_records: list[dict[str, object]] = []
+    for item in papers:
+        if item.source == "arxiv":
+            arxiv_records.append(
+                {
+                    "id": item.id,
+                    "title": item.title,
+                    "abstract": item.abstract,
+                    "year": item.year,
+                    "authors": list(item.authors),
+                }
+            )
+        s2_record: dict[str, object] = {
+            "id": item.id,
+            "references": list(item.references),
+            "citations": list(item.citations),
+        }
+        if item.source == "s2":
+            s2_record.update(
+                {
+                    "title": item.title,
+                    "abstract": item.abstract,
+                    "year": item.year,
+                    "authors": list(item.authors),
+                }
+            )
+        s2_records.append(s2_record)
+    return _ListClient(arxiv_records), _ListClient(s2_records)
+
+
+class RetrievalClientTests(unittest.TestCase):
+    def test_merge_dedup_and_graph_weights(self) -> None:
+        papers = [
+            paper("p1", "alpha", references=["p2", "p3"], year=2020),
+            paper("p2", "alpha", year=2021),
+            paper("p3", "beta", year=2022),
+        ]
+        config = RetrievalConfig(
+            seed_k=1, max_hops=1, w_bm25=0.0, w_graph=1.0, w_recency=0.0
+        )
+        result = RetrievalClient(*clients_for(papers), config=config).retrieve("alpha")
+
+        ids = [hit.paper.id for hit in result.hits]
+        self.assertEqual(ids, ["p1", "p2", "p3"])
+        self.assertEqual(len(ids), len(set(ids)))
+        by_id = {hit.paper.id: hit for hit in result.hits}
+        self.assertEqual(by_id["p2"].graph_distance, 0)
+        self.assertEqual(by_id["p2"].graph_score, 1.0)
+        self.assertEqual(by_id["p3"].graph_distance, 1)
+        self.assertEqual(by_id["p3"].graph_score, 0.6)
+        self.assertEqual(by_id["p3"].bm25_score, 0.0)
+
+        default_result = RetrievalClient(*clients_for(papers)).retrieve("alpha")
+        for hit in default_result.hits:
+            expected = (
+                0.5 * hit.bm25_score_norm
+                + 0.3 * hit.graph_score
+                + 0.2 * hit.recency_score
+            )
+            self.assertTrue(math.isclose(hit.final_score, expected))
+
+    def test_two_hop_graph_score(self) -> None:
+        papers = [
+            paper("p1", "alpha", references=["p2"]),
+            paper("p2", "beta", references=["p3"]),
+            paper("p3", "gamma"),
+        ]
+        config = RetrievalConfig(
+            seed_k=1, max_hops=2, w_bm25=0.0, w_graph=1.0, w_recency=0.0
+        )
+        result = RetrievalClient(*clients_for(papers), config=config).retrieve("alpha")
+        self.assertEqual([hit.paper.id for hit in result.hits], ["p1", "p2", "p3"])
+        by_id = {hit.paper.id: hit for hit in result.hits}
+        self.assertEqual(by_id["p3"].graph_distance, 2)
+        self.assertEqual(by_id["p3"].graph_score, 0.3)
+
+    def test_recency_ramp(self) -> None:
+        papers = [paper("p1", "alpha", year=2015), paper("p2", "alpha", year=2025)]
+        config = RetrievalConfig(
+            max_hops=0, w_bm25=0.0, w_graph=0.0, w_recency=1.0
+        )
+        result = RetrievalClient(*clients_for(papers), config=config).retrieve("alpha")
+        by_id = {hit.paper.id: hit for hit in result.hits}
+        self.assertEqual(by_id["p1"].final_score, 0.0)
+        self.assertEqual(by_id["p2"].final_score, 1.0)
+        self.assertEqual(result.hits[0].paper.id, "p2")
+
+    def test_empty_query_returns_zeroed_metrics(self) -> None:
+        corpus = build_corpus()
+        client = RetrievalClient(
+            ArxivMockClient(corpus), SemanticScholarMockClient(corpus)
+        )
+        result = client.retrieve("")
+        self.assertEqual(result.hits, [])
+        self.assertEqual(result.metrics.hit_count, 0)
+        self.assertEqual(result.metrics.average_score, 0.0)
+        self.assertEqual(result.metrics.top_score, 0.0)
+        self.assertGreaterEqual(result.metrics.wall_time_ms, 0.0)
+
+    def test_config_validation(self) -> None:
+        with self.assertRaises(ValueError):
+            RetrievalConfig(max_hops=3)
+        with self.assertRaises(ValueError):
+            RetrievalConfig(b=1.5)
+        with self.assertRaises(ValueError):
+            RetrievalConfig(seed_k=0)
+        with self.assertRaises(ValueError):
+            RetrievalConfig(w_bm25=-0.1)
+        with self.assertRaises(ValueError):
+            RetrievalConfig(w_bm25=0.0, w_graph=0.0, w_recency=0.0)
+        with self.assertRaises(ValueError):
+            RetrievalConfig(k1=-1.0)
