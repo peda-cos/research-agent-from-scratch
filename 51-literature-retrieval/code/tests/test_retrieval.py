@@ -1,20 +1,24 @@
 from __future__ import annotations
 
+import io
 import math
 import unittest
 from collections import Counter
 from collections.abc import Sequence
+from contextlib import redirect_stdout
 
 from code.main import (
     ArxivMockClient,
     BM25Index,
     CitationGraph,
+    DEMO_QUERY,
     Paper,
     RetrievalClient,
     RetrievalConfig,
     SemanticScholarMockClient,
     build_corpus,
     load_corpus,
+    main,
     tokenize,
 )
 
@@ -315,3 +319,82 @@ class RetrievalClientTests(unittest.TestCase):
             RetrievalConfig(w_bm25=0.0, w_graph=0.0, w_recency=0.0)
         with self.assertRaises(ValueError):
             RetrievalConfig(k1=-1.0)
+
+
+class EndToEndTests(unittest.TestCase):
+    def test_default_query_rescues_p010_from_graph_only(self) -> None:
+        corpus = build_corpus()
+        client = RetrievalClient(
+            ArxivMockClient(corpus), SemanticScholarMockClient(corpus)
+        )
+        result = client.retrieve(DEMO_QUERY)
+        by_id = {hit.paper.id: hit for hit in result.hits}
+
+        self.assertIn("p019", by_id)
+        self.assertGreater(by_id["p019"].bm25_score, 0.0)
+        self.assertIn("p010", by_id)
+        self.assertEqual(by_id["p010"].bm25_score, 0.0)
+        self.assertEqual(by_id["p010"].bm25_score_norm, 0.0)
+        self.assertEqual(by_id["p010"].graph_distance, 1)
+        self.assertEqual(by_id["p010"].graph_score, 0.6)
+
+        ids = [hit.paper.id for hit in result.hits]
+        self.assertEqual(len(ids), len(set(ids)))
+        self.assertEqual(result.metrics.hit_count, len(result.hits))
+        self.assertEqual(result.metrics.top_score, result.hits[0].final_score)
+        expected_average = math.fsum(hit.final_score for hit in result.hits) / len(
+            result.hits
+        )
+        self.assertTrue(math.isclose(result.metrics.average_score, expected_average))
+        self.assertGreaterEqual(result.metrics.wall_time_ms, 0.0)
+
+        no_hops = RetrievalClient(
+            ArxivMockClient(corpus),
+            SemanticScholarMockClient(corpus),
+            RetrievalConfig(max_hops=0),
+        ).retrieve(DEMO_QUERY)
+        self.assertNotIn("p010", {hit.paper.id for hit in no_hops.hits})
+
+    def test_retrieval_is_deterministic(self) -> None:
+        corpus = build_corpus()
+        client = RetrievalClient(
+            ArxivMockClient(corpus), SemanticScholarMockClient(corpus)
+        )
+
+        def signature() -> list[tuple[object, ...]]:
+            return [
+                (
+                    hit.paper.id,
+                    hit.bm25_score,
+                    hit.bm25_score_norm,
+                    hit.graph_distance,
+                    hit.graph_score,
+                    hit.recency_score,
+                    hit.final_score,
+                )
+                for hit in client.retrieve(DEMO_QUERY).hits
+            ]
+
+        self.assertEqual(signature(), signature())
+        self.assertEqual(build_corpus(), build_corpus())
+
+    def test_cli_hops_and_empty_results(self) -> None:
+        output = _run_main(["--hops", "2"])
+        self.assertIn("p010@1", output)
+        self.assertIn("Graph-only ids:", output)
+
+        output = _run_main(["--hops", "0"])
+        self.assertNotIn("p010", output)
+        self.assertIn("Graph-only ids: none", output)
+
+        output = _run_main(["--query", "xyzzy"])
+        self.assertIn("No papers matched.", output)
+
+
+def _run_main(argv: Sequence[str]) -> str:
+    stream = io.StringIO()
+    with redirect_stdout(stream):
+        exit_code = main(argv)
+    if exit_code != 0:
+        raise AssertionError(f"main returned {exit_code}")
+    return stream.getvalue()
