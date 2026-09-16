@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import argparse
 import math
 import re
 import time
@@ -1018,3 +1019,87 @@ class RetrievalClient:
             hits=hits,
             metrics=RetrievalMetrics(hit_count, average_score, top_score, elapsed),
         )
+
+
+DEMO_QUERY = "sparse attention for long context inference"
+
+
+def _positive_int(value: str) -> int:
+    parsed = int(value)
+    if parsed < 1:
+        raise argparse.ArgumentTypeError("value must be a positive integer")
+    return parsed
+
+
+def _source_counts(papers: Iterable[Paper]) -> Counter[str]:
+    return Counter(paper.source for paper in papers)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Deterministic literature retrieval demo")
+    parser.add_argument("--query", default=DEMO_QUERY, help="research query")
+    parser.add_argument(
+        "--hops",
+        type=int,
+        choices=(0, 1, 2),
+        default=2,
+        help="citation-graph expansion depth",
+    )
+    parser.add_argument(
+        "--limit",
+        type=_positive_int,
+        default=10,
+        help="maximum rows to print",
+    )
+    args = parser.parse_args(argv)
+
+    corpus = build_corpus()
+    config = RetrievalConfig(max_hops=args.hops)
+    client = RetrievalClient(
+        ArxivMockClient(corpus), SemanticScholarMockClient(corpus), config
+    )
+    result = client.retrieve(args.query)
+
+    lexical_hits = sum(1 for hit in result.hits if hit.graph_distance == 0)
+    graph_only = [hit for hit in result.hits if hit.graph_distance > 0]
+    sources = _source_counts(client.papers)
+    min_year = min((paper.year for paper in client.papers), default=0)
+    max_year = max((paper.year for paper in client.papers), default=0)
+
+    lines = [
+        "Literature Retrieval demo",
+        f"Corpus: {len(client.papers)} papers | {min_year}-{max_year} | "
+        f"arxiv={sources.get('arxiv', 0)} | s2={sources.get('s2', 0)}",
+        f"Query: {args.query}",
+        f"Hops: {config.max_hops} | seed_k: {config.seed_k} | "
+        f"weights: bm25={config.w_bm25:.2f} graph={config.w_graph:.2f} "
+        f"recency={config.w_recency:.2f}",
+        f"Lexical hits: {lexical_hits} | graph-only hits: {len(graph_only)} | "
+        f"merged: {result.metrics.hit_count}",
+        f"Top score: {result.metrics.top_score:.4f} | "
+        f"average: {result.metrics.average_score:.4f}",
+    ]
+    if graph_only:
+        ids = ", ".join(f"{hit.paper.id}@{hit.graph_distance}" for hit in graph_only)
+        lines.append(f"Graph-only ids: {ids}")
+    else:
+        lines.append("Graph-only ids: none")
+    lines.append("")
+
+    if not result.hits:
+        lines.append("No papers matched.")
+    else:
+        lines.append("rank  id    year  final   bm25    gdist  source  title")
+        for rank, hit in enumerate(result.hits[: args.limit], start=1):
+            lines.append(
+                f"{rank:>4}  {hit.paper.id}  {hit.paper.year}  "
+                f"{hit.final_score:.4f}  {hit.bm25_score:.4f}  "
+                f"{hit.graph_distance:>5}  {hit.paper.source:<6}  {hit.paper.title}"
+            )
+
+    print("\n".join(lines))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
