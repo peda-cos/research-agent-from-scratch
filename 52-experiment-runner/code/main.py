@@ -8,6 +8,7 @@ cap. Results carry one terminal state and the final JSON metrics blob.
 
 from __future__ import annotations
 
+import argparse
 import copy
 import json
 import logging
@@ -36,6 +37,8 @@ _MAX_LINE_CHARS = 1_048_576
 _READ_CHUNK_CHARS = 8_192
 _JOIN_TIMEOUT_S = 2.0
 _ESCAPED_JOIN_TIMEOUT_S = 1.0
+
+EXPERIMENT_SCRIPT = Path(__file__).resolve().parent / "experiments" / "sparsity_experiment.py"
 
 
 @dataclass(frozen=True, slots=True)
@@ -450,3 +453,69 @@ class AblationRunner:
         for spec, value in zip(specs, values):
             results[value] = self._runner.run(spec)
         return AblationTable(knob=knob, results=results)
+
+
+def _format_metric(value: Any) -> str:
+    if isinstance(value, float):
+        return f"{value:.6f}"
+    return str(value)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Deterministic experiment runner demo")
+    parser.add_argument("--seed", type=int, default=7, help="experiment seed")
+    args = parser.parse_args(argv)
+
+    base = ExperimentSpec(
+        spec_id="exp_001",
+        hypothesis_id=1,
+        script_path=str(EXPERIMENT_SCRIPT),
+        config={
+            "steps": 120,
+            "learning_rate": 0.08,
+            "sparsity": 0.0,
+            "log_every": 30,
+        },
+        seed=args.seed,
+        wall_timeout_s=5.0,
+        memory_cap_mb=1024,
+        metric_keys=["train_loss", "val_loss", "perplexity", "nonzero_weights"],
+    )
+    timeout_spec = replace(
+        base,
+        spec_id="exp_002",
+        config={**base.config, "sleep_s": 5.0},
+        wall_timeout_s=1.0,
+        memory_cap_mb=512,
+    )
+
+    runner = ExperimentRunner()
+    base_result = runner.run(base)
+    timeout_result = runner.run(timeout_spec)
+    table = AblationRunner(runner).run(base, "sparsity", [0.0, 0.05, 0.2, 0.5])
+
+    metric_text = " ".join(
+        f"{key}={_format_metric(base_result.metrics.get(key))}"
+        for key in base.metric_keys
+    )
+    lines = [
+        "Experiment Runner demo",
+        f"base: seed={args.seed} wall_timeout_s=5.00 memory_cap_mb=1024",
+        f"exp_001: terminal={base_result.terminal} exit={base_result.exit_code} "
+        f"metrics {metric_text} intermediate={len(base_result.intermediate_metrics)}",
+        f"exp_002: terminal={timeout_result.terminal}",
+        "ablation: knob=sparsity base=exp_001",
+    ]
+    for value, result in table.results.items():
+        lines.append(
+            f"  value={value} terminal={result.terminal} "
+            f"val_loss={_format_metric(result.metrics.get('val_loss'))} "
+            f"nonzero_weights={_format_metric(result.metrics.get('nonzero_weights'))}"
+        )
+
+    print("\n".join(lines))
+    return 0 if base_result.terminal == "ok" and timeout_result.terminal == "timeout" else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
