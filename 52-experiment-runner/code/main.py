@@ -21,7 +21,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal, Protocol, TextIO, cast
 
@@ -390,3 +390,63 @@ class ExperimentRunner:
             proc.kill()
         except OSError:
             pass
+
+
+def ablate(base: ExperimentSpec, knob: str, values: list[Any]) -> list[ExperimentSpec]:
+    """Return one spec per knob value, changing only that config key."""
+
+    if not knob.strip():
+        raise ValueError("knob must be non-empty")
+
+    specs: list[ExperimentSpec] = []
+    for value in values:
+        config = copy.deepcopy(base.config)
+        config[knob] = copy.deepcopy(value)
+        specs.append(
+            replace(
+                base,
+                config=config,
+                spec_id=f"{base.spec_id}_{knob}_{value}",
+            )
+        )
+    return specs
+
+
+@dataclass(frozen=True, slots=True)
+class AblationTable:
+    """Results of a single-knob sweep, keyed by the knob value."""
+
+    knob: str
+    results: dict[Any, ExperimentResult]
+
+
+class AblationRunner:
+    """Run one-knob-at-a-time sweeps in input order."""
+
+    def __init__(self, runner: ExperimentRunner | None = None) -> None:
+        self._runner = runner if runner is not None else ExperimentRunner()
+
+    def run(
+        self,
+        base: ExperimentSpec,
+        knob: str,
+        values: list[Any],
+    ) -> AblationTable:
+        if not knob.strip():
+            raise ValueError("knob must be non-empty")
+
+        seen: set[Any] = set()
+        for value in values:
+            try:
+                hash(value)
+            except TypeError as exc:
+                raise TypeError("ablation values must be hashable") from exc
+            if value in seen:
+                raise ValueError("ablation values must be unique")
+            seen.add(value)
+
+        specs = ablate(base, knob, values)
+        results: dict[Any, ExperimentResult] = {}
+        for spec, value in zip(specs, values):
+            results[value] = self._runner.run(spec)
+        return AblationTable(knob=knob, results=results)
