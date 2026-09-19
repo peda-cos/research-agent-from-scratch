@@ -11,6 +11,7 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from numbers import Integral, Real
 from typing import Literal, Protocol
 
 Direction = Literal["higher_is_better", "lower_is_better"]
@@ -64,6 +65,10 @@ class Verdict:
 
 class PairingError(ValueError):
     """Candidate and baseline runs cannot be matched by seed."""
+
+
+class _InvalidMetric(ValueError):
+    """A run does not expose a usable value for the requested metric."""
 
 
 class ExperimentResultLike(Protocol):
@@ -213,3 +218,299 @@ def relative_improvement(
     if direction == HIGHER:
         return (candidate_mean - baseline_mean) / abs(baseline_mean)
     return (baseline_mean - candidate_mean) / abs(baseline_mean)
+
+
+def _format_p(value: float | None) -> str:
+    if value is None:
+        return "n/a"
+    if 0.0 < value < 1e-4:
+        return f"{value:.3e}"
+    return f"{value:.4f}"
+
+
+class Evaluator:
+    """Join normalisation, improvement, and a paired test into one verdict."""
+
+    def __init__(
+        self,
+        significance_threshold: float = 0.05,
+        improvement_threshold: float = 0.02,
+    ) -> None:
+        if (
+            not math.isfinite(significance_threshold)
+            or significance_threshold < 0.0
+            or significance_threshold > 1.0
+        ):
+            raise ValueError("significance_threshold must be finite and in [0, 1]")
+        if not math.isfinite(improvement_threshold) or improvement_threshold < 0.0:
+            raise ValueError("improvement_threshold must be finite and non-negative")
+
+        self.significance_threshold = significance_threshold
+        self.improvement_threshold = improvement_threshold
+
+    def evaluate(
+        self,
+        hypothesis_id: int,
+        metric_spec: MetricSpec,
+        candidates: Sequence[ExperimentResultLike],
+        baselines: Sequence[ExperimentResultLike],
+    ) -> Verdict:
+        terminal_failure = self._terminal_failure(candidates, baselines)
+        if terminal_failure is not None:
+            return self._failed_verdict(hypothesis_id, metric_spec, terminal_failure)
+
+        pairs = self._pair_by_seed(candidates, baselines)
+        try:
+            candidate_values, baseline_values = self._metric_values(metric_spec, pairs)
+        except _InvalidMetric as exc:
+            return self._failed_verdict(hypothesis_id, metric_spec, str(exc))
+
+        n = len(candidate_values)
+        candidate_mean = math.fsum(candidate_values) / n
+        baseline_mean = math.fsum(baseline_values) / n
+        try:
+            improvement = relative_improvement(
+                candidate_mean,
+                baseline_mean,
+                metric_spec.direction,
+            )
+        except ValueError as exc:
+            return self._failed_verdict(hypothesis_id, metric_spec, str(exc))
+
+        _, p_value = paired_t_test(candidate_values, baseline_values)
+        verdict_label = self._decide(improvement, p_value)
+        rationale = self._rationale(
+            metric_spec,
+            verdict_label,
+            improvement,
+            p_value,
+            n,
+        )
+
+        return Verdict(
+            hypothesis_id=hypothesis_id,
+            metric=metric_spec.name,
+            direction=metric_spec.direction,
+            scale=metric_spec.scale,
+            candidate_mean=candidate_mean,
+            baseline_mean=baseline_mean,
+            improvement=improvement,
+            p_value=p_value,
+            significance_threshold=self.significance_threshold,
+            improvement_threshold=self.improvement_threshold,
+            verdict=verdict_label,
+            rationale=rationale,
+        )
+
+    def _decide(
+        self,
+        improvement: float,
+        p_value: float | None,
+    ) -> VerdictLabel:
+        if abs(improvement) < self.improvement_threshold:
+            return "noise"
+        if p_value is None or p_value > self.significance_threshold:
+            return "noise"
+        if improvement > 0.0:
+            return "improved"
+        return "regressed"
+
+    def _rationale(
+        self,
+        metric_spec: MetricSpec,
+        verdict_label: VerdictLabel,
+        improvement: float,
+        p_value: float | None,
+        n: int,
+    ) -> str:
+        magnitude = abs(improvement)
+        p_text = _format_p(p_value)
+
+        if verdict_label == "improved":
+            return (
+                f"{metric_spec.name} improved by {magnitude:.2%} "
+                f"(p={p_text}, n={n})."
+            )
+        if verdict_label == "regressed":
+            return (
+                f"{metric_spec.name} regressed by {magnitude:.2%} "
+                f"(p={p_text}, n={n})."
+            )
+        if abs(improvement) < self.improvement_threshold:
+            return (
+                f"{metric_spec.name} changed by {magnitude:.2%}, below the "
+                f"{self.improvement_threshold:.2%} improvement threshold "
+                f"(p={p_text}, n={n})."
+            )
+        if p_value is None:
+            seed_word = "seed" if n == 1 else "seeds"
+            return (
+                f"{metric_spec.name} changed by {magnitude:.2%} but only {n} "
+                f"paired {seed_word} available; a p-value needs at least 2."
+            )
+        return (
+            f"{metric_spec.name} changed by {magnitude:.2%} but p={p_text} "
+            f"exceeds the {self.significance_threshold:.2%} significance "
+            f"threshold (n={n})."
+        )
+
+    def _failed_verdict(
+        self,
+        hypothesis_id: int,
+        metric_spec: MetricSpec,
+        reason: str,
+    ) -> Verdict:
+        return Verdict(
+            hypothesis_id=hypothesis_id,
+            metric=metric_spec.name,
+            direction=metric_spec.direction,
+            scale=metric_spec.scale,
+            candidate_mean=math.nan,
+            baseline_mean=math.nan,
+            improvement=0.0,
+            p_value=None,
+            significance_threshold=self.significance_threshold,
+            improvement_threshold=self.improvement_threshold,
+            verdict="failed",
+            rationale=f"no {metric_spec.name} verdict: {reason}.",
+        )
+
+    @staticmethod
+    def _terminal_failure(
+        candidates: Sequence[ExperimentResultLike],
+        baselines: Sequence[ExperimentResultLike],
+    ) -> str | None:
+        for role, results in (("candidate", candidates), ("baseline", baselines)):
+            for result in results:
+                if result.terminal != "ok":
+                    return (
+                        f"{role} run {result.spec_id!r} ended "
+                        f"{result.terminal!r}, expected 'ok'"
+                    )
+        return None
+
+    @staticmethod
+    def _pair_by_seed(
+        candidates: Sequence[ExperimentResultLike],
+        baselines: Sequence[ExperimentResultLike],
+    ) -> list[tuple[int, ExperimentResultLike, ExperimentResultLike]]:
+        candidate_by_seed = Evaluator._index_by_seed(candidates, "candidate")
+        baseline_by_seed = Evaluator._index_by_seed(baselines, "baseline")
+
+        if not candidate_by_seed and not baseline_by_seed:
+            raise PairingError("no paired runs: both result lists are empty")
+
+        candidate_seeds = set(candidate_by_seed)
+        baseline_seeds = set(baseline_by_seed)
+        if candidate_seeds != baseline_seeds:
+            candidate_only = sorted(candidate_seeds - baseline_seeds)
+            baseline_only = sorted(baseline_seeds - candidate_seeds)
+            raise PairingError(
+                f"seed sets differ: candidate-only {candidate_only}, "
+                f"baseline-only {baseline_only}"
+            )
+
+        return [
+            (seed, candidate_by_seed[seed], baseline_by_seed[seed])
+            for seed in sorted(candidate_by_seed)
+        ]
+
+    @staticmethod
+    def _index_by_seed(
+        results: Sequence[ExperimentResultLike],
+        role: str,
+    ) -> dict[int, ExperimentResultLike]:
+        index: dict[int, ExperimentResultLike] = {}
+        for result in results:
+            metrics = result.metrics
+            if "seed" not in metrics:
+                raise PairingError(
+                    f"{role} run {result.spec_id!r} has no 'seed' metric"
+                )
+            raw_seed = metrics["seed"]
+            if isinstance(raw_seed, bool) or not isinstance(raw_seed, Integral):
+                raise PairingError(
+                    f"{role} run {result.spec_id!r} has no integer metrics['seed']"
+                )
+            seed = int(raw_seed)
+            if seed in index:
+                raise PairingError(f"duplicate {role} seed {seed}")
+            index[seed] = result
+        return index
+
+    @staticmethod
+    def _metric_values(
+        metric_spec: MetricSpec,
+        pairs: Sequence[tuple[int, ExperimentResultLike, ExperimentResultLike]],
+    ) -> tuple[list[float], list[float]]:
+        candidate_values: list[float] = []
+        baseline_values: list[float] = []
+
+        for seed, candidate, baseline in pairs:
+            candidate_value = Evaluator._read_metric(
+                candidate,
+                metric_spec.name,
+                seed,
+                "candidate",
+            )
+            baseline_value = Evaluator._read_metric(
+                baseline,
+                metric_spec.name,
+                seed,
+                "baseline",
+            )
+
+            if metric_spec.scale == LOG:
+                if candidate_value <= 0.0:
+                    raise _InvalidMetric(
+                        f"candidate run {candidate.spec_id!r} seed {seed} has a "
+                        f"non-positive {metric_spec.name!r} value for log scale"
+                    )
+                if baseline_value <= 0.0:
+                    raise _InvalidMetric(
+                        f"baseline run {baseline.spec_id!r} seed {seed} has a "
+                        f"non-positive {metric_spec.name!r} value for log scale"
+                    )
+                candidate_value = math.log(candidate_value)
+                baseline_value = math.log(baseline_value)
+
+            candidate_values.append(candidate_value)
+            baseline_values.append(baseline_value)
+
+        return candidate_values, baseline_values
+
+    @staticmethod
+    def _read_metric(
+        result: ExperimentResultLike,
+        metric_name: str,
+        seed: int,
+        role: str,
+    ) -> float:
+        metrics = result.metrics
+        if metric_name not in metrics:
+            raise _InvalidMetric(
+                f"{role} run {result.spec_id!r} seed {seed} has no "
+                f"{metric_name!r} metric"
+            )
+
+        raw_value = metrics[metric_name]
+        if isinstance(raw_value, bool) or not isinstance(raw_value, Real):
+            raise _InvalidMetric(
+                f"{role} run {result.spec_id!r} seed {seed} has a non-numeric "
+                f"{metric_name!r} value"
+            )
+
+        try:
+            value = float(raw_value)
+        except (TypeError, ValueError, OverflowError):
+            raise _InvalidMetric(
+                f"{role} run {result.spec_id!r} seed {seed} has an unreadable "
+                f"{metric_name!r} value"
+            ) from None
+
+        if not math.isfinite(value):
+            raise _InvalidMetric(
+                f"{role} run {result.spec_id!r} seed {seed} has a non-finite "
+                f"{metric_name!r} value"
+            )
+        return value

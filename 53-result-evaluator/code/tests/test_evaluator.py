@@ -5,6 +5,13 @@ import unittest
 from collections.abc import Sequence
 
 from code.main import (
+    HIGHER,
+    LINEAR,
+    LOG,
+    LOWER,
+    Evaluator,
+    MetricSpec,
+    PairingError,
     RunResult,
     paired_t_test,
     regularized_incomplete_beta,
@@ -91,6 +98,92 @@ class StatisticalTests(unittest.TestCase):
             paired_t_test([1.0, 2.0], [1.0])
         with self.assertRaises(ValueError):
             paired_t_test([math.nan], [1.0])
+
+
+class PairingAndNormalisationTests(unittest.TestCase):
+    def test_log_normalised_path(self) -> None:
+        candidates = run_values([28.0, 28.0, 28.0], prefix="candidate")
+        baselines = run_values([32.0, 32.0, 32.0], prefix="baseline")
+        spec = MetricSpec("perplexity", direction=LOWER, scale=LOG)
+
+        verdict = Evaluator().evaluate(7, spec, candidates, baselines)
+
+        self.assertEqual(verdict.verdict, "improved")
+        self.assertAlmostEqual(verdict.candidate_mean, math.log(28.0), places=12)
+        self.assertAlmostEqual(verdict.baseline_mean, math.log(32.0), places=12)
+        expected = (math.log(32.0) - math.log(28.0)) / math.log(32.0)
+        self.assertAlmostEqual(verdict.improvement, expected, places=12)
+        self.assertEqual(verdict.p_value, 0.0)
+
+    def test_pairing_error_on_seed_mismatch(self) -> None:
+        candidates = run_values([1.0, 2.0], prefix="candidate")
+        baselines = [
+            RunResult("baseline1", "ok", {"seed": 1, "perplexity": 1.0}),
+            RunResult("baseline2", "ok", {"seed": 3, "perplexity": 2.0}),
+        ]
+        spec = MetricSpec("perplexity", direction=LOWER)
+
+        with self.assertRaises(PairingError):
+            Evaluator().evaluate(1, spec, candidates, baselines)
+
+    def test_pairing_is_order_independent(self) -> None:
+        candidates = run_values(
+            [0.90, 0.91, 0.89], prefix="candidate", metric="accuracy"
+        )
+        baselines = run_values(
+            [0.80, 0.81, 0.79], prefix="baseline", metric="accuracy"
+        )
+        spec = MetricSpec("accuracy", direction=HIGHER)
+
+        first = Evaluator().evaluate(2, spec, candidates, baselines)
+        second = Evaluator().evaluate(2, spec, candidates, list(reversed(baselines)))
+
+        self.assertEqual(first, second)
+
+    def test_duplicate_seed_and_empty_lists_raise_pairing_error(self) -> None:
+        spec = MetricSpec("perplexity", direction=LOWER)
+        duplicate_candidates = [
+            RunResult("candidate1", "ok", {"seed": 1, "perplexity": 1.0}),
+            RunResult("candidate2", "ok", {"seed": 1, "perplexity": 2.0}),
+        ]
+        baselines = run_values([1.0], prefix="baseline")
+
+        with self.assertRaises(PairingError):
+            Evaluator().evaluate(3, spec, duplicate_candidates, baselines)
+        with self.assertRaises(PairingError):
+            Evaluator().evaluate(3, spec, [], [])
+
+    def test_missing_or_invalid_metric_returns_failed(self) -> None:
+        spec = MetricSpec("perplexity", direction=LOWER)
+        baselines = run_values([32.0], prefix="baseline")
+
+        missing = Evaluator().evaluate(
+            4,
+            spec,
+            [RunResult("candidate_missing", "ok", {"seed": 1})],
+            baselines,
+        )
+        self.assertEqual(missing.verdict, "failed")
+        self.assertIn("has no 'perplexity' metric", missing.rationale)
+
+        non_finite = Evaluator().evaluate(
+            5,
+            spec,
+            run_values([math.nan], prefix="candidate"),
+            baselines,
+        )
+        self.assertEqual(non_finite.verdict, "failed")
+        self.assertIn("non-finite", non_finite.rationale)
+
+        log_spec = MetricSpec("perplexity", direction=LOWER, scale=LOG)
+        non_positive = Evaluator().evaluate(
+            6,
+            log_spec,
+            run_values([0.0], prefix="candidate"),
+            baselines,
+        )
+        self.assertEqual(non_positive.verdict, "failed")
+        self.assertIn("non-positive", non_positive.rationale)
 
 
 if __name__ == "__main__":
