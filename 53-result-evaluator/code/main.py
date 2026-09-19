@@ -514,3 +514,137 @@ class Evaluator:
                 f"{metric_name!r} value"
             )
         return value
+
+
+def _runs(prefix: str, metric: str, values: Sequence[float]) -> list[RunResult]:
+    return [
+        RunResult(
+            spec_id=f"{prefix}{index}",
+            terminal="ok",
+            metrics={"seed": index, metric: value},
+        )
+        for index, value in enumerate(values, start=1)
+    ]
+
+
+def main() -> int:
+    evaluator = Evaluator()
+    cases: list[
+        tuple[int, str, MetricSpec, list[RunResult], list[RunResult]]
+    ] = [
+        (
+            1,
+            "perplexity",
+            MetricSpec("perplexity", direction=LOWER, scale=LOG),
+            _runs(
+                "candidate",
+                "perplexity",
+                [28.0, 28.5, 28.2, 28.9, 28.4, 29.1, 28.3, 28.8],
+            ),
+            _runs(
+                "baseline",
+                "perplexity",
+                [32.0, 32.4, 31.8, 32.6, 32.2, 32.8, 32.1, 32.5],
+            ),
+        ),
+        (
+            2,
+            "accuracy",
+            MetricSpec("accuracy", direction=HIGHER),
+            _runs(
+                "candidate",
+                "accuracy",
+                [0.780, 0.805, 0.790, 0.815, 0.775, 0.800],
+            ),
+            _runs(
+                "baseline",
+                "accuracy",
+                [0.810, 0.830, 0.820, 0.840, 0.800, 0.830],
+            ),
+        ),
+        (
+            3,
+            "throughput",
+            MetricSpec("throughput", direction=HIGHER),
+            _runs(
+                "candidate",
+                "throughput",
+                [100.5, 102.4, 98.3, 101.2, 99.2, 100.3],
+            ),
+            _runs(
+                "baseline",
+                "throughput",
+                [100.0, 102.0, 98.0, 101.0, 99.0, 100.0],
+            ),
+        ),
+        (
+            4,
+            "latency",
+            MetricSpec("latency", direction=LOWER),
+            _runs(
+                "candidate",
+                "latency",
+                [96.0, 118.0, 80.0, 112.0, 94.0],
+            ),
+            _runs(
+                "baseline",
+                "latency",
+                [100.0, 120.0, 90.0, 110.0, 100.0],
+            ),
+        ),
+        (
+            5,
+            "perplexity_failed",
+            MetricSpec("perplexity", direction=LOWER, scale=LOG),
+            [RunResult("exp_failed", "timeout", {"seed": 1})],
+            _runs("baseline", "perplexity", [32.0]),
+        ),
+    ]
+
+    print("Result Evaluator demo")
+    labels: list[VerdictLabel] = []
+    for hypothesis_id, name, metric_spec, candidates, baselines in cases:
+        verdict = evaluator.evaluate(
+            hypothesis_id,
+            metric_spec,
+            candidates,
+            baselines,
+        )
+        labels.append(verdict.verdict)
+
+        improvement_text = (
+            "n/a"
+            if verdict.verdict == "failed"
+            else f"{verdict.improvement:+.2%}"
+        )
+        candidate_mean_text = (
+            "n/a"
+            if math.isnan(verdict.candidate_mean)
+            else f"{verdict.candidate_mean:.6f}"
+        )
+        baseline_mean_text = (
+            "n/a"
+            if math.isnan(verdict.baseline_mean)
+            else f"{verdict.baseline_mean:.6f}"
+        )
+        print(
+            f"{name}: verdict={verdict.verdict} "
+            f"improvement={improvement_text} "
+            f"p={_format_p(verdict.p_value)} "
+            f"candidate_mean={candidate_mean_text} "
+            f"baseline_mean={baseline_mean_text}"
+        )
+        print(f"  rationale: {verdict.rationale}")
+
+    expected: list[VerdictLabel] = [
+        "improved",
+        "regressed",
+        "noise",
+        "noise",
+        "failed",
+    ]
+    return 0 if labels == expected else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

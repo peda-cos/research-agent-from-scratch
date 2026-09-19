@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import io
 import math
 import unittest
 from collections.abc import Sequence
+from contextlib import redirect_stdout
 from typing import cast
 
 from code.main import (
@@ -16,6 +18,7 @@ from code.main import (
     PairingError,
     RunResult,
     Scale,
+    main,
     paired_t_test,
     regularized_incomplete_beta,
     two_sided_p,
@@ -368,6 +371,25 @@ class VerdictPathTests(unittest.TestCase):
         self.assertEqual([result.spec_id for result in baselines], baseline_ids)
         self.assertEqual([result.metrics for result in candidates], candidate_metrics)
         self.assertEqual([result.metrics for result in baselines], baseline_metrics)
+
+
+class DemoTests(unittest.TestCase):
+    def test_demo_is_deterministic(self) -> None:
+        first = io.StringIO()
+        second = io.StringIO()
+        with redirect_stdout(first):
+            first_code = main()
+        with redirect_stdout(second):
+            second_code = main()
+
+        output = first.getvalue()
+        self.assertEqual(first_code, 0)
+        self.assertEqual(second_code, 0)
+        self.assertEqual(output, second.getvalue())
+        self.assertTrue(output.startswith("Result Evaluator demo\n"))
+        for label in ("improved", "regressed", "noise", "failed"):
+            self.assertIn(f"verdict={label}", output)
+        self.assertEqual(output.count("  rationale: "), 5)
 
 
 if __name__ == "__main__":
