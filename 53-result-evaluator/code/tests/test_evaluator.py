@@ -3,16 +3,19 @@ from __future__ import annotations
 import math
 import unittest
 from collections.abc import Sequence
+from typing import cast
 
 from code.main import (
     HIGHER,
     LINEAR,
     LOG,
     LOWER,
+    Direction,
     Evaluator,
     MetricSpec,
     PairingError,
     RunResult,
+    Scale,
     paired_t_test,
     regularized_incomplete_beta,
     two_sided_p,
@@ -184,6 +187,187 @@ class PairingAndNormalisationTests(unittest.TestCase):
         )
         self.assertEqual(non_positive.verdict, "failed")
         self.assertIn("non-positive", non_positive.rationale)
+
+
+class VerdictPathTests(unittest.TestCase):
+    def test_improved_path(self) -> None:
+        candidates = run_values(
+            [0.875, 0.9375, 0.8125, 0.90625],
+            prefix="candidate",
+            metric="accuracy",
+        )
+        baselines = run_values(
+            [0.75, 0.8125, 0.6875, 0.78125],
+            prefix="baseline",
+            metric="accuracy",
+        )
+        verdict = Evaluator().evaluate(
+            11,
+            MetricSpec("accuracy", direction=HIGHER, scale=LINEAR),
+            candidates,
+            baselines,
+        )
+
+        self.assertEqual(verdict.verdict, "improved")
+        self.assertGreater(verdict.improvement, 0.0)
+        self.assertEqual(verdict.p_value, 0.0)
+        self.assertEqual(verdict.hypothesis_id, 11)
+        self.assertEqual(verdict.metric, "accuracy")
+        self.assertEqual(verdict.direction, HIGHER)
+        self.assertEqual(verdict.scale, LINEAR)
+        self.assertIn("improved by", verdict.rationale)
+
+    def test_regressed_path(self) -> None:
+        candidates = run_values(
+            [0.80, 0.82, 0.79, 0.81],
+            prefix="candidate",
+            metric="accuracy",
+        )
+        baselines = run_values(
+            [0.90, 0.92, 0.89, 0.91],
+            prefix="baseline",
+            metric="accuracy",
+        )
+        verdict = Evaluator().evaluate(
+            12,
+            MetricSpec("accuracy", direction=HIGHER),
+            candidates,
+            baselines,
+        )
+
+        self.assertEqual(verdict.verdict, "regressed")
+        self.assertLess(verdict.improvement, 0.0)
+        self.assertIn("regressed", verdict.rationale)
+
+    def test_noise_below_improvement_threshold(self) -> None:
+        verdict = Evaluator().evaluate(
+            13,
+            MetricSpec("perplexity", direction=LOWER),
+            run_values([99.0, 99.0, 99.0], prefix="candidate"),
+            run_values([100.0, 100.0, 100.0], prefix="baseline"),
+        )
+
+        self.assertEqual(verdict.verdict, "noise")
+        self.assertEqual(verdict.p_value, 0.0)
+        self.assertIn("2.00% improvement threshold", verdict.rationale)
+
+    def test_noise_not_significant(self) -> None:
+        verdict = Evaluator().evaluate(
+            14,
+            MetricSpec("latency", direction=LOWER),
+            run_values(
+                [96.0, 118.0, 80.0, 112.0, 94.0],
+                prefix="candidate",
+                metric="latency",
+            ),
+            run_values(
+                [100.0, 120.0, 90.0, 110.0, 100.0],
+                prefix="baseline",
+                metric="latency",
+            ),
+        )
+
+        self.assertEqual(verdict.verdict, "noise")
+        self.assertGreater(verdict.improvement, 0.02)
+        self.assertIsNotNone(verdict.p_value)
+        assert verdict.p_value is not None
+        self.assertGreater(verdict.p_value, 0.05)
+        self.assertIn("5.00% significance threshold", verdict.rationale)
+
+    def test_noise_with_single_pair(self) -> None:
+        verdict = Evaluator().evaluate(
+            15,
+            MetricSpec("perplexity", direction=LOWER),
+            run_values([90.0], prefix="candidate"),
+            run_values([100.0], prefix="baseline"),
+        )
+
+        self.assertEqual(verdict.verdict, "noise")
+        self.assertGreater(verdict.improvement, 0.02)
+        self.assertIsNone(verdict.p_value)
+        self.assertIn("at least 2", verdict.rationale)
+
+    def test_failed_terminal_path(self) -> None:
+        spec = MetricSpec("perplexity", direction=LOWER, scale=LOG)
+        failed_candidate = Evaluator().evaluate(
+            16,
+            spec,
+            [RunResult("exp_failed", "timeout", {"seed": 1})],
+            run_values([32.0], prefix="baseline"),
+        )
+
+        self.assertEqual(failed_candidate.verdict, "failed")
+        self.assertIsNone(failed_candidate.p_value)
+        self.assertTrue(math.isnan(failed_candidate.candidate_mean))
+        self.assertTrue(math.isnan(failed_candidate.baseline_mean))
+        self.assertIn("exp_failed", failed_candidate.rationale)
+        self.assertIn("timeout", failed_candidate.rationale)
+
+        failed_baseline = Evaluator().evaluate(
+            17,
+            spec,
+            run_values([28.0], prefix="candidate"),
+            [RunResult("baseline_failed", "crash", {"seed": 1})],
+        )
+        self.assertEqual(failed_baseline.verdict, "failed")
+        self.assertIn("baseline_failed", failed_baseline.rationale)
+        self.assertIn("crash", failed_baseline.rationale)
+
+    def test_improvement_threshold_boundary(self) -> None:
+        verdict = Evaluator().evaluate(
+            18,
+            MetricSpec("perplexity", direction=LOWER),
+            run_values([98.0, 98.0, 98.0], prefix="candidate"),
+            run_values([100.0, 100.0, 100.0], prefix="baseline"),
+        )
+
+        self.assertAlmostEqual(verdict.improvement, 0.02, places=15)
+        self.assertEqual(verdict.p_value, 0.0)
+        self.assertEqual(verdict.verdict, "improved")
+
+    def test_contract_validation(self) -> None:
+        with self.assertRaises(ValueError):
+            MetricSpec(" ", HIGHER)
+        with self.assertRaises(ValueError):
+            MetricSpec("accuracy", cast(Direction, "sideways"))
+        with self.assertRaises(ValueError):
+            MetricSpec("accuracy", HIGHER, cast(Scale, "sqrt"))
+        with self.assertRaises(ValueError):
+            Evaluator(significance_threshold=-0.1)
+        with self.assertRaises(ValueError):
+            Evaluator(significance_threshold=1.1)
+        with self.assertRaises(ValueError):
+            Evaluator(significance_threshold=math.nan)
+        with self.assertRaises(ValueError):
+            Evaluator(improvement_threshold=-0.1)
+        with self.assertRaises(ValueError):
+            Evaluator(improvement_threshold=math.nan)
+
+    def test_evaluation_is_deterministic_and_pure(self) -> None:
+        candidates = run_values(
+            [0.90, 0.92, 0.89],
+            prefix="candidate",
+            metric="accuracy",
+        )
+        baselines = run_values(
+            [0.80, 0.82, 0.79],
+            prefix="baseline",
+            metric="accuracy",
+        )
+        candidate_ids = [result.spec_id for result in candidates]
+        baseline_ids = [result.spec_id for result in baselines]
+        candidate_metrics = [dict(result.metrics) for result in candidates]
+        baseline_metrics = [dict(result.metrics) for result in baselines]
+        spec = MetricSpec("accuracy", direction=HIGHER)
+
+        first = Evaluator().evaluate(19, spec, candidates, baselines)
+        second = Evaluator().evaluate(19, spec, candidates, baselines)
+
+        self.assertEqual(first, second)
+        self.assertEqual([result.spec_id for result in candidates], candidate_ids)
+        self.assertEqual([result.spec_id for result in baselines], baseline_ids)
+        self.assertEqual([result.metrics for result in candidates], candidate_metrics)
+        self.assertEqual([result.metrics for result in baselines], baseline_metrics)
 
 
 if __name__ == "__main__":
