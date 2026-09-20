@@ -21,6 +21,7 @@ from code.main import (
     main,
     paired_t_test,
     regularized_incomplete_beta,
+    relative_improvement,
     two_sided_p,
 )
 
@@ -105,6 +106,24 @@ class StatisticalTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             paired_t_test([math.nan], [1.0])
 
+    def test_relative_improvement_is_direction_aware(self) -> None:
+        self.assertAlmostEqual(
+            relative_improvement(1.1, 1.0, HIGHER), 0.1, places=12
+        )
+        self.assertAlmostEqual(
+            relative_improvement(0.9, 1.0, LOWER), 0.1, places=12
+        )
+        self.assertAlmostEqual(
+            relative_improvement(0.9, 1.0, HIGHER), -0.1, places=12
+        )
+        self.assertAlmostEqual(
+            relative_improvement(1.1, 1.0, LOWER), -0.1, places=12
+        )
+        with self.assertRaises(ValueError):
+            relative_improvement(1.0, 0.0, LOWER)
+        with self.assertRaises(ValueError):
+            relative_improvement(math.nan, 1.0, LOWER)
+
 
 class PairingAndNormalisationTests(unittest.TestCase):
     def test_log_normalised_path(self) -> None:
@@ -158,6 +177,20 @@ class PairingAndNormalisationTests(unittest.TestCase):
             Evaluator().evaluate(3, spec, duplicate_candidates, baselines)
         with self.assertRaises(PairingError):
             Evaluator().evaluate(3, spec, [], [])
+        with self.assertRaises(PairingError):
+            Evaluator().evaluate(
+                3,
+                spec,
+                [RunResult("candidate_no_seed", "ok", {})],
+                baselines,
+            )
+        with self.assertRaises(PairingError):
+            Evaluator().evaluate(
+                3,
+                spec,
+                [RunResult("candidate_bad_seed", "ok", {"seed": "1"})],
+                baselines,
+            )
 
     def test_missing_or_invalid_metric_returns_failed(self) -> None:
         spec = MetricSpec("perplexity", direction=LOWER)
@@ -218,6 +251,8 @@ class VerdictPathTests(unittest.TestCase):
         self.assertEqual(verdict.metric, "accuracy")
         self.assertEqual(verdict.direction, HIGHER)
         self.assertEqual(verdict.scale, LINEAR)
+        self.assertEqual(verdict.significance_threshold, 0.05)
+        self.assertEqual(verdict.improvement_threshold, 0.02)
         self.assertIn("improved by", verdict.rationale)
 
     def test_regressed_path(self) -> None:
@@ -315,6 +350,18 @@ class VerdictPathTests(unittest.TestCase):
         self.assertEqual(failed_baseline.verdict, "failed")
         self.assertIn("baseline_failed", failed_baseline.rationale)
         self.assertIn("crash", failed_baseline.rationale)
+
+    def test_zero_baseline_mean_returns_failed(self) -> None:
+        verdict = Evaluator().evaluate(
+            18,
+            MetricSpec("loss", direction=LOWER),
+            run_values([1.0], prefix="candidate", metric="loss"),
+            run_values([0.0], prefix="baseline", metric="loss"),
+        )
+
+        self.assertEqual(verdict.verdict, "failed")
+        self.assertIsNone(verdict.p_value)
+        self.assertIn("baseline mean is zero", verdict.rationale)
 
     def test_improvement_threshold_boundary(self) -> None:
         verdict = Evaluator().evaluate(
