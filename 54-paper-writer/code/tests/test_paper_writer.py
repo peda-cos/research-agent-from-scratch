@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import base64
 import json
+import os
+import re
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any
+from unittest import mock
 
 from code.main import (
     BibEntry,
@@ -14,6 +18,7 @@ from code.main import (
     MockProseGenerator,
     Paper,
     PaperValidationError,
+    PaperWriter,
     Section,
     read_experiment_manifest,
     render_latex,
@@ -466,6 +471,255 @@ class ProseTests(unittest.TestCase):
             "This section records the current state of empty section.",
             fallback,
         )
+
+
+class WriterTests(unittest.TestCase):
+    def test_manifest_content_and_copied_figures(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            _write_png(root / "src" / "a.png")
+            _write_png(root / "src" / "b.png")
+            paper = _paper(
+                sections=(
+                    Section(
+                        "introduction",
+                        "Introduction",
+                        cites=("alpha", "beta"),
+                        figures=("fig-a",),
+                        outline="Intro outline.",
+                    ),
+                    Section(
+                        "results",
+                        "Results",
+                        cites=("alpha",),
+                        figures=("fig-a", "fig-b"),
+                        outline="Results outline.",
+                    ),
+                ),
+                figures=(
+                    Figure("fig-a", root / "src" / "a.png", "A figure."),
+                    Figure("fig-b", root / "src" / "b.png", "B figure."),
+                ),
+                bibliography=(
+                    BibEntry("alpha", {"title": "Alpha", "year": "2026"}),
+                    BibEntry("beta", {"title": "Beta", "year": "2026"}),
+                    BibEntry("unused", {"title": "Unused", "year": "2026"}),
+                ),
+            )
+            output = root / "out"
+
+            result = PaperWriter().write(paper, output)
+
+            self.assertEqual(result, output)
+            self.assertEqual(
+                {entry.name for entry in output.iterdir()},
+                {"paper.tex", "references.bib", "manifest.json", "figures"},
+            )
+            manifest: dict[str, Any] = json.loads(
+                (output / "manifest.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(manifest["artifacts"], ["paper.tex", "references.bib", "manifest.json"])
+            self.assertEqual(manifest["citations"], ["alpha", "beta"])
+            self.assertEqual(
+                [section["id"] for section in manifest["sections"]],
+                ["introduction", "results"],
+            )
+            self.assertEqual(
+                manifest["figures"][0]["path"], "figures/01-fig-a.png"
+            )
+            self.assertEqual(
+                manifest["figures"][1]["path"], "figures/02-fig-b.png"
+            )
+            self.assertEqual(
+                manifest["figures"][0]["referenced_by"],
+                ["introduction", "results"],
+            )
+            self.assertEqual(
+                manifest["figures"][1]["referenced_by"], ["results"]
+            )
+            self.assertEqual(
+                (output / "figures" / "01-fig-a.png").read_bytes(), _PNG_1X1
+            )
+            self.assertEqual(
+                (output / "figures" / "02-fig-b.png").read_bytes(), _PNG_1X1
+            )
+
+            tex = (output / "paper.tex").read_text(encoding="utf-8")
+            self.assertIn(
+                r"\includegraphics[width=0.85\linewidth]"
+                r"{figures/01-fig-a.png}",
+                tex,
+            )
+            self.assertIn("Intro outline.", tex)
+            self.assertNotIn("[[cite:", tex)
+            self.assertNotIn("[[fig:", tex)
+
+            first_tex = (output / "paper.tex").read_bytes()
+            PaperWriter().write(paper, output)
+            self.assertEqual((output / "paper.tex").read_bytes(), first_tex)
+
+    def test_bibliography_contains_exactly_declared_entries(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            paper = _paper(
+                bibliography=(
+                    BibEntry(
+                        "alpha",
+                        {"title": "Alpha", "year": "2026"},
+                    ),
+                    BibEntry(
+                        "unused",
+                        {"title": "Unused", "year": "2026"},
+                    ),
+                )
+            )
+            output = root / "out"
+
+            PaperWriter().write(paper, output)
+
+            self.assertEqual(
+                {entry.name for entry in output.iterdir()},
+                {"paper.tex", "references.bib", "manifest.json"},
+            )
+            bibliography = (output / "references.bib").read_text(
+                encoding="utf-8"
+            )
+            keys = re.findall(
+                r"^@\w+\{([^,]+),$",
+                bibliography,
+                flags=re.MULTILINE,
+            )
+            self.assertEqual(keys, ["alpha", "unused"])
+            manifest: dict[str, Any] = json.loads(
+                (output / "manifest.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(manifest["citations"], [])
+            self.assertEqual(manifest["figures"], [])
+
+    def test_writer_refuses_unrelated_output_and_missing_inputs(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            valid = _paper()
+
+            with self.subTest("unrelated output entry"):
+                output = root / "occupied"
+                output.mkdir()
+                (output / "notes.txt").write_text("keep", encoding="utf-8")
+                with self.assertRaisesRegex(
+                    PaperValidationError,
+                    r"unexpected entry 'notes.txt'",
+                ):
+                    PaperWriter().write(valid, output)
+                self.assertEqual(
+                    (output / "notes.txt").read_text(encoding="utf-8"),
+                    "keep",
+                )
+                self.assertFalse((output / "paper.tex").exists())
+
+            with self.subTest("missing figure source"):
+                output = root / "missing-figure"
+                paper = _paper(
+                    figures=(
+                        Figure(
+                            "gone",
+                            root / "gone.png",
+                            "Missing figure.",
+                        ),
+                    )
+                )
+                with self.assertRaisesRegex(
+                    PaperValidationError,
+                    r"figure 'gone' file not found",
+                ):
+                    PaperWriter().write(paper, output)
+                self.assertFalse(output.exists())
+
+            with self.subTest("failed gate"):
+                output = root / "failed-gate"
+                paper = _paper(
+                    sections=(
+                        Section(
+                            "introduction",
+                            "Introduction",
+                            cites=("ghost",),
+                        ),
+                    )
+                )
+                with self.assertRaisesRegex(
+                    PaperValidationError,
+                    r"cites undeclared key 'ghost'",
+                ):
+                    PaperWriter().write(paper, output)
+                self.assertFalse(output.exists())
+
+    def test_write_rolls_back_when_atomic_swap_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            output = root / "out"
+            first = _paper(title="First Paper")
+            PaperWriter().write(first, output)
+            first_tex = (output / "paper.tex").read_text(encoding="utf-8")
+
+            real_replace = os.replace
+            calls = 0
+
+            def flaky_replace(
+                source: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+                destination: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+            ) -> None:
+                nonlocal calls
+                calls += 1
+                if calls == 2:
+                    raise OSError("injected swap failure")
+                real_replace(source, destination)
+
+            second = _paper(title="Second Paper")
+            with mock.patch(
+                "code.main.os.replace",
+                side_effect=flaky_replace,
+            ):
+                with self.assertRaisesRegex(OSError, "injected swap failure"):
+                    PaperWriter().write(second, output)
+
+            self.assertEqual(
+                (output / "paper.tex").read_text(encoding="utf-8"),
+                first_tex,
+            )
+            self.assertIn(r"\title{First Paper}", first_tex)
+            self.assertEqual(
+                [
+                    entry.name
+                    for entry in root.iterdir()
+                    if entry.name.startswith(".out.")
+                ],
+                [],
+            )
+
+    def test_custom_generator_fills_only_empty_bodies(self) -> None:
+        class CustomGenerator:
+            def generate(self, section: Section) -> str:
+                return f"Custom prose for {section.id}."
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            paper = _paper(
+                sections=(
+                    Section("authored", "Authored", body="Authored prose."),
+                    Section("generated", "Generated"),
+                )
+            )
+            output = root / "out"
+
+            PaperWriter(CustomGenerator()).write(paper, output)
+
+            tex = (output / "paper.tex").read_text(encoding="utf-8")
+            self.assertIn("Authored prose.", tex)
+            self.assertIn("Custom prose for generated.", tex)
+            self.assertNotIn("is generated from its outline", tex)
+            self.assertEqual(
+                {entry.name for entry in output.iterdir()},
+                {"paper.tex", "references.bib", "manifest.json"},
+            )
 
 
 if __name__ == "__main__":

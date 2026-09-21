@@ -10,9 +10,12 @@ machine-readable manifest as one atomic directory swap.
 from __future__ import annotations
 
 import json
+import os
 import re
+import shutil
+import tempfile
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import Protocol, cast
@@ -119,6 +122,9 @@ _BIB_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]*$")
 _ENTRY_TYPE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9]*$")
 _FIELD_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]*$")
 _SUPPORTED_FIGURE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".pdf"})
+_OUTPUT_ENTRIES = frozenset(
+    {"manifest.json", "paper.tex", "references.bib", "figures"}
+)
 
 _LATEX_ESCAPES = {
     "\\": r"\textbackslash{}",
@@ -434,3 +440,173 @@ def render_latex(paper: Paper) -> str:
         r"\end{document}",
     ]
     return "\n\n".join(parts) + "\n"
+
+
+def _check_output_dir(output: Path) -> None:
+    if not output.name:
+        raise PaperValidationError(f"invalid output path: {output}")
+    if output.is_symlink():
+        raise PaperValidationError(f"output path is a symlink: {output}")
+    if output.exists() and not output.is_dir():
+        raise PaperValidationError(
+            f"output path exists and is not a directory: {output}"
+        )
+    if output.is_dir():
+        for entry in sorted(output.iterdir(), key=lambda path: path.name):
+            if entry.name not in _OUTPUT_ENTRIES:
+                raise PaperValidationError(
+                    f"refusing to replace {output}: unexpected entry "
+                    f"'{entry.name}'"
+                )
+
+
+def _build_manifest(paper: Paper) -> dict[str, object]:
+    citations = sorted(
+        {key for section in paper.sections for key in section.cites}
+    )
+    figures: list[dict[str, object]] = []
+    for figure in paper.figures:
+        referenced_by = [
+            section.id
+            for section in paper.sections
+            if figure.id in section.figures
+        ]
+        figures.append(
+            {
+                "caption": figure.caption,
+                "id": figure.id,
+                "label": figure.label,
+                "path": figure.path.as_posix(),
+                "referenced_by": referenced_by,
+            }
+        )
+    sections: list[dict[str, object]] = [
+        {
+            "citations": list(section.cites),
+            "figures": list(section.figures),
+            "id": section.id,
+            "title": section.title,
+        }
+        for section in paper.sections
+    ]
+    return {
+        "artifacts": ["paper.tex", "references.bib", "manifest.json"],
+        "authors": list(paper.authors),
+        "citations": citations,
+        "figures": figures,
+        "sections": sections,
+        "title": paper.title,
+    }
+
+
+@dataclass(frozen=True, slots=True)
+class _PreparedPaper:
+    paper: Paper
+    copies: tuple[tuple[Path, Path], ...]
+
+
+class PaperWriter:
+    """Fill prose, validate, and emit one paper directory atomically."""
+
+    def __init__(self, prose_generator: ProseGenerator | None = None) -> None:
+        self._prose_generator = prose_generator or MockProseGenerator()
+
+    def write(self, paper: Paper, output_dir: str | Path) -> Path:
+        output = Path(output_dir)
+        _check_output_dir(output)
+        prepared = self._prepare(paper)
+        tex = render_latex(prepared.paper)
+        bibliography = _render_bibliography(prepared.paper)
+        manifest = _build_manifest(prepared.paper)
+        self._commit(output, tex, bibliography, manifest, prepared.copies)
+        return output
+
+    def _prepare(self, paper: Paper) -> _PreparedPaper:
+        filled_sections = tuple(
+            replace(section, body=self._prose_generator.generate(section))
+            if not section.body.strip()
+            else section
+            for section in paper.sections
+        )
+        prepared = replace(paper, sections=filled_sections)
+        validate_paper(prepared)
+
+        copies: list[tuple[Path, Path]] = []
+        figures: list[Figure] = []
+        for index, figure in enumerate(prepared.figures, start=1):
+            source = figure.path.expanduser()
+            if not source.is_file():
+                raise PaperValidationError(
+                    f"figure '{figure.id}' file not found: {source}"
+                )
+            emitted = Path("figures") / (
+                f"{index:02d}-{_slug(figure.id, 'figure')}"
+                f"{source.suffix.lower()}"
+            )
+            figures.append(replace(figure, path=emitted))
+            copies.append((source, emitted))
+        return _PreparedPaper(
+            replace(prepared, figures=tuple(figures)),
+            tuple(copies),
+        )
+
+    @staticmethod
+    def _commit(
+        output: Path,
+        tex: str,
+        bibliography: str,
+        manifest: Mapping[str, object],
+        copies: tuple[tuple[Path, Path], ...],
+    ) -> None:
+        output.parent.mkdir(parents=True, exist_ok=True)
+        stage = Path(
+            tempfile.mkdtemp(
+                prefix=f".{output.name}.stage-",
+                dir=output.parent,
+            )
+        )
+        backup: Path | None = None
+        try:
+            (stage / "paper.tex").write_text(
+                tex, encoding="utf-8", newline="\n"
+            )
+            (stage / "references.bib").write_text(
+                bibliography, encoding="utf-8", newline="\n"
+            )
+            manifest_text = (
+                json.dumps(
+                    manifest,
+                    indent=2,
+                    sort_keys=True,
+                    ensure_ascii=False,
+                )
+                + "\n"
+            )
+            (stage / "manifest.json").write_text(
+                manifest_text, encoding="utf-8", newline="\n"
+            )
+            if copies:
+                (stage / "figures").mkdir()
+                for source, relative in copies:
+                    shutil.copyfile(source, stage / relative)
+
+            if output.exists():
+                backup = Path(
+                    tempfile.mkdtemp(
+                        prefix=f".{output.name}.backup-",
+                        dir=output.parent,
+                    )
+                )
+                os.replace(output, backup)
+            try:
+                os.replace(stage, output)
+            except BaseException:
+                if backup is not None:
+                    os.replace(backup, output)
+                    backup = None
+                raise
+            if backup is not None:
+                shutil.rmtree(backup, ignore_errors=True)
+                backup = None
+        finally:
+            shutil.rmtree(stage, ignore_errors=True)
