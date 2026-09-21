@@ -9,11 +9,13 @@ machine-readable manifest as one atomic directory swap.
 
 from __future__ import annotations
 
+import json
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
+from typing import cast
 
 
 class PaperValidationError(ValueError):
@@ -226,6 +228,113 @@ def _render_bibliography(paper: Paper) -> str:
     if not entries:
         return ""
     return "\n\n".join(entries) + "\n"
+
+
+def _slug(text: str, fallback: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
+    return slug or fallback
+
+
+def _as_object(value: object, context: str) -> Mapping[str, object]:
+    if not isinstance(value, Mapping):
+        raise PaperValidationError(f"{context} must be a JSON object")
+    return cast(Mapping[str, object], value)
+
+
+def read_experiment_manifest(
+    paths: Sequence[str | Path] | str | Path,
+) -> list[Figure]:
+    """Convert one or more experiment manifests into figure records.
+
+    Relative artifact paths resolve against their manifest's directory. Ids use
+    one counter across all supplied manifests so they stay unique and stable.
+    """
+
+    if isinstance(paths, (str, Path)):
+        manifest_paths = [Path(paths)]
+    else:
+        manifest_paths = [Path(path) for path in paths]
+
+    figures: list[Figure] = []
+    counter = 0
+    for manifest_path in manifest_paths:
+        try:
+            text = manifest_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise PaperValidationError(
+                f"cannot read experiment manifest '{manifest_path}': {exc}"
+            ) from exc
+        try:
+            raw: object = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise PaperValidationError(
+                f"invalid JSON in experiment manifest '{manifest_path}': {exc.msg}"
+            ) from exc
+
+        root = _as_object(raw, f"experiment manifest '{manifest_path}'")
+        name = root.get("name")
+        if not isinstance(name, str) or not name.strip():
+            raise PaperValidationError(
+                f"experiment manifest '{manifest_path}' must contain a "
+                "non-empty 'name' string"
+            )
+        artifacts = root.get("artifacts")
+        if not isinstance(artifacts, list):
+            raise PaperValidationError(
+                f"experiment manifest '{manifest_path}' must contain an "
+                "'artifacts' list"
+            )
+
+        for index, item in enumerate(artifacts, start=1):
+            artifact = _as_object(
+                item,
+                f"experiment manifest '{manifest_path}' artifact {index}",
+            )
+            artifact_path = artifact.get("path")
+            if not isinstance(artifact_path, str) or not artifact_path.strip():
+                raise PaperValidationError(
+                    f"experiment manifest '{manifest_path}' artifact {index} "
+                    "must contain a non-empty 'path' string"
+                )
+            caption = artifact.get("caption")
+            if not isinstance(caption, str) or not caption.strip():
+                raise PaperValidationError(
+                    f"experiment manifest '{manifest_path}' artifact {index} "
+                    "must contain a non-empty 'caption' string"
+                )
+
+            source = Path(artifact_path)
+            if not source.is_absolute():
+                source = manifest_path.parent / source
+            try:
+                source = source.resolve(strict=True)
+            except OSError as exc:
+                raise PaperValidationError(
+                    f"experiment manifest '{manifest_path}' artifact {index} "
+                    f"file not found: {source}"
+                ) from exc
+            if not source.is_file():
+                raise PaperValidationError(
+                    f"experiment manifest '{manifest_path}' artifact {index} "
+                    f"file not found: {source}"
+                )
+            suffix = source.suffix.lower()
+            if suffix not in _SUPPORTED_FIGURE_SUFFIXES:
+                raise PaperValidationError(
+                    f"experiment manifest '{manifest_path}' artifact {index} "
+                    f"has unsupported figure suffix: '{source.suffix}'"
+                )
+
+            counter += 1
+            figures.append(
+                Figure(
+                    id=f"{_slug(name, 'experiment')}-{counter}",
+                    path=source,
+                    caption=caption.strip(),
+                )
+            )
+
+    return figures
 
 
 def render_latex(paper: Paper) -> str:

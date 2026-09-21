@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import base64
+import json
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -11,9 +14,26 @@ from code.main import (
     Paper,
     PaperValidationError,
     Section,
+    read_experiment_manifest,
     render_latex,
     validate_paper,
 )
+
+_PNG_1X1 = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAFgwJ/lK3Q6wAAAABJRU5ErkJggg=="
+)
+
+
+def _write_png(path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(_PNG_1X1)
+
+
+def _write_manifest(path: Path, name: str, artifacts: list[dict[str, str]]) -> None:
+    path.write_text(
+        json.dumps({"name": name, "artifacts": artifacts}),
+        encoding="utf-8",
+    )
 
 
 def _paper(**overrides: object) -> Paper:
@@ -286,6 +306,112 @@ class ValidationTests(unittest.TestCase):
             with self.subTest(label):
                 with self.assertRaisesRegex(PaperValidationError, message):
                     validate_paper(paper)
+
+
+class ManifestTests(unittest.TestCase):
+    def test_read_experiment_manifest_injects_figures(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            _write_png(root / "figures" / "a.png")
+            _write_png(root / "figures" / "b.png")
+            _write_png(root / "figures" / "c.png")
+
+            first = root / "first.json"
+            _write_manifest(
+                first,
+                "Sparsity Sweep",
+                [
+                    {"path": "figures/a.png", "caption": "  First caption.  "},
+                    {"path": "figures/b.png", "caption": "Second caption."},
+                ],
+            )
+            second = root / "second.json"
+            _write_manifest(
+                second,
+                "Ablation",
+                [{"path": "figures/c.png", "caption": "Third caption."}],
+            )
+
+            single = read_experiment_manifest(first)
+            self.assertEqual(
+                [figure.id for figure in single],
+                ["sparsity-sweep-1", "sparsity-sweep-2"],
+            )
+            self.assertEqual(single[0].caption, "First caption.")
+            self.assertEqual(single[0].path, (root / "figures" / "a.png").resolve())
+            self.assertEqual(single[0].label, "fig:sparsity-sweep-1")
+
+            combined = read_experiment_manifest([first, second])
+            self.assertEqual(
+                [figure.id for figure in combined],
+                ["sparsity-sweep-1", "sparsity-sweep-2", "ablation-3"],
+            )
+            self.assertEqual(combined[2].caption, "Third caption.")
+            self.assertEqual(combined[2].path, (root / "figures" / "c.png").resolve())
+
+    def test_read_experiment_manifest_rejects_bad_input(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            _write_png(root / "ok.png")
+
+            with self.subTest("missing artifact"):
+                manifest = root / "missing.json"
+                _write_manifest(
+                    manifest,
+                    "Missing",
+                    [{"path": "absent.png", "caption": "Absent."}],
+                )
+                with self.assertRaisesRegex(
+                    PaperValidationError,
+                    r"artifact 1 file not found",
+                ):
+                    read_experiment_manifest(manifest)
+
+            with self.subTest("malformed JSON"):
+                malformed = root / "malformed.json"
+                malformed.write_text("{", encoding="utf-8")
+                with self.assertRaisesRegex(
+                    PaperValidationError,
+                    r"invalid JSON in experiment manifest",
+                ):
+                    read_experiment_manifest(malformed)
+
+            with self.subTest("unsupported suffix"):
+                svg = root / "plot.svg"
+                svg.write_text("<svg/>", encoding="utf-8")
+                manifest = root / "svg.json"
+                _write_manifest(
+                    manifest,
+                    "Vector",
+                    [{"path": "plot.svg", "caption": "Vector."}],
+                )
+                with self.assertRaisesRegex(
+                    PaperValidationError,
+                    r"unsupported figure suffix: '.svg'",
+                ):
+                    read_experiment_manifest(manifest)
+
+            with self.subTest("non-object root"):
+                array = root / "array.json"
+                array.write_text("[]", encoding="utf-8")
+                with self.assertRaisesRegex(
+                    PaperValidationError,
+                    r"must be a JSON object",
+                ):
+                    read_experiment_manifest(array)
+
+            with self.subTest("empty name"):
+                manifest = root / "empty-name.json"
+                _write_manifest(
+                    manifest,
+                    "   ",
+                    [{"path": "ok.png", "caption": "Ok."}],
+                )
+                with self.assertRaisesRegex(
+                    PaperValidationError,
+                    r"non-empty 'name' string",
+                ):
+                    read_experiment_manifest(manifest)
 
 
 if __name__ == "__main__":
