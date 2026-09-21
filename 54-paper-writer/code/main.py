@@ -15,7 +15,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
-from typing import cast
+from typing import Protocol, cast
 
 
 class PaperValidationError(ValueError):
@@ -74,6 +74,43 @@ class Paper:
     sections: tuple[Section, ...]
     figures: tuple[Figure, ...]
     bibliography: tuple[BibEntry, ...]
+
+
+class ProseGenerator(Protocol):
+    """Callable prose source that fills one section slot at a time."""
+
+    def generate(self, section: Section) -> str: ...
+
+
+class MockProseGenerator:
+    """Deterministic two-paragraph prose for tests and the demo."""
+
+    def generate(self, section: Section) -> str:
+        summary = section.outline.strip()
+        if not summary:
+            summary = (
+                "This section records the current state of "
+                f"{section.title.lower()}."
+            )
+        first = f"{section.title} is generated from its outline. {summary}"
+
+        cite_markers = " ".join(
+            f"[[cite:{key}]]" for key in section.cites
+        )
+        figure_markers = " ".join(
+            f"[[fig:{figure_id}]]" for figure_id in section.figures
+        )
+        if cite_markers and figure_markers:
+            second = (
+                f"The argument cites {cite_markers} and shows {figure_markers}."
+            )
+        elif cite_markers:
+            second = f"The argument cites {cite_markers}."
+        elif figure_markers:
+            second = f"The argument shows {figure_markers}."
+        else:
+            second = "No citation or figure slot is declared for this section."
+        return f"{first}\n\n{second}"
 
 
 _PLACEHOLDER_RE = re.compile(r"\[\[(cite|fig):([^\[\]\n]+)\]\]")

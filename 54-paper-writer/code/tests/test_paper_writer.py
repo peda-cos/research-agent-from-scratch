@@ -11,6 +11,7 @@ from pathlib import Path
 from code.main import (
     BibEntry,
     Figure,
+    MockProseGenerator,
     Paper,
     PaperValidationError,
     Section,
@@ -412,6 +413,59 @@ class ManifestTests(unittest.TestCase):
                     r"non-empty 'name' string",
                 ):
                     read_experiment_manifest(manifest)
+
+
+class ProseTests(unittest.TestCase):
+    def test_mock_generator_is_deterministic_and_exact(self) -> None:
+        generator = MockProseGenerator()
+        section = Section(
+            "intro",
+            "Introduction",
+            cites=("a", "b"),
+            figures=("f1",),
+            outline="  Outline sentence.  ",
+        )
+
+        body = generator.generate(section)
+        self.assertEqual(
+            body.split("\n\n"),
+            [
+                "Introduction is generated from its outline. Outline sentence.",
+                "The argument cites [[cite:a]] [[cite:b]] and shows [[fig:f1]].",
+            ],
+        )
+        self.assertEqual(body, generator.generate(section))
+        self.assertEqual(body.count("[[cite:a]]"), 1)
+        self.assertEqual(body.count("[[cite:b]]"), 1)
+        self.assertEqual(body.count("[[fig:f1]]"), 1)
+        self.assertEqual(body.count("[[cite:"), 2)
+        self.assertEqual(body.count("[[fig:"), 1)
+
+        cases = (
+            (
+                Section("cites", "Cites", cites=("a",), outline="S."),
+                "The argument cites [[cite:a]].",
+            ),
+            (
+                Section("figures", "Figures", figures=("f1",), outline="S."),
+                "The argument shows [[fig:f1]].",
+            ),
+            (
+                Section("plain", "Plain", outline="S."),
+                "No citation or figure slot is declared for this section.",
+            ),
+        )
+        for case, expected_second in cases:
+            with self.subTest(case.id):
+                paragraphs = generator.generate(case).split("\n\n")
+                self.assertEqual(len(paragraphs), 2)
+                self.assertEqual(paragraphs[1], expected_second)
+
+        fallback = generator.generate(Section("empty", "Empty Section"))
+        self.assertIn(
+            "This section records the current state of empty section.",
+            fallback,
+        )
 
 
 if __name__ == "__main__":
