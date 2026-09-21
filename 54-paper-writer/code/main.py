@@ -75,6 +75,11 @@ class Paper:
 
 
 _PLACEHOLDER_RE = re.compile(r"\[\[(cite|fig):([^\[\]\n]+)\]\]")
+_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]*$")
+_BIB_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]*$")
+_ENTRY_TYPE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9]*$")
+_FIELD_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]*$")
+_SUPPORTED_FIGURE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".pdf"})
 
 _LATEX_ESCAPES = {
     "\\": r"\textbackslash{}",
@@ -94,6 +99,83 @@ def escape_latex(text: str) -> str:
     """Escape every LaTeX-special character in one pass."""
 
     return "".join(_LATEX_ESCAPES.get(character, character) for character in text)
+
+
+def validate_paper(paper: Paper) -> None:
+    """Check every structural contract before any file is written."""
+
+    if not paper.title.strip():
+        raise PaperValidationError("title must be non-empty")
+    if not paper.abstract.strip():
+        raise PaperValidationError("abstract must be non-empty")
+
+    seen_sections: set[str] = set()
+    for section in paper.sections:
+        if section.id in seen_sections:
+            raise PaperValidationError(f"duplicate section id: '{section.id}'")
+        seen_sections.add(section.id)
+        if not _ID_RE.fullmatch(section.id):
+            raise PaperValidationError(f"invalid section id: '{section.id}'")
+        if not section.title.strip():
+            raise PaperValidationError(
+                f"section '{section.id}' title must be non-empty"
+            )
+
+    seen_figures: set[str] = set()
+    for figure in paper.figures:
+        if figure.id in seen_figures:
+            raise PaperValidationError(f"duplicate figure id: '{figure.id}'")
+        seen_figures.add(figure.id)
+        if not _ID_RE.fullmatch(figure.id):
+            raise PaperValidationError(f"invalid figure id: '{figure.id}'")
+        if not figure.caption.strip():
+            raise PaperValidationError(
+                f"figure '{figure.id}' caption must be non-empty"
+            )
+        suffix = figure.path.suffix
+        if suffix.lower() not in _SUPPORTED_FIGURE_SUFFIXES:
+            raise PaperValidationError(
+                f"figure '{figure.id}' path has unsupported suffix: '{suffix}'"
+            )
+
+    seen_keys: set[str] = set()
+    for entry in paper.bibliography:
+        if entry.key in seen_keys:
+            raise PaperValidationError(
+                f"duplicate bibliography key: '{entry.key}'"
+            )
+        seen_keys.add(entry.key)
+        if not _BIB_KEY_RE.fullmatch(entry.key):
+            raise PaperValidationError(
+                f"invalid bibliography key: '{entry.key}'"
+            )
+        if not _ENTRY_TYPE_RE.fullmatch(entry.entry_type):
+            raise PaperValidationError(
+                f"invalid bibliography entry type: '{entry.entry_type}'"
+            )
+        for name, value in entry.fields.items():
+            if not _FIELD_NAME_RE.fullmatch(name):
+                raise PaperValidationError(
+                    f"invalid bibliography field name: '{name}' on '{entry.key}'"
+                )
+            if not isinstance(value, str):
+                raise PaperValidationError(
+                    f"bibliography field '{name}' on '{entry.key}' must be a string"
+                )
+
+    for section in paper.sections:
+        for key in section.cites:
+            if key not in seen_keys:
+                raise PaperValidationError(
+                    f"section '{section.id}' cites undeclared key '{key}'"
+                )
+        for figure_id in section.figures:
+            if figure_id not in seen_figures:
+                raise PaperValidationError(
+                    f"section '{section.id}' references undeclared figure "
+                    f"'{figure_id}'"
+                )
+        _render_body(section.body, section)
 
 
 def _render_body(body: str, section: Section) -> str:
@@ -152,6 +234,8 @@ def render_latex(paper: Paper) -> str:
     Figure blocks follow the first section that names them; figures named by no
     section are emitted after the last section in declaration order.
     """
+
+    validate_paper(paper)
 
     first_reference: dict[str, int] = {}
     for index, section in enumerate(paper.sections):

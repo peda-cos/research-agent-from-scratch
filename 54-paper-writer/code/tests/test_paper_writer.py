@@ -5,7 +5,15 @@ from __future__ import annotations
 import unittest
 from pathlib import Path
 
-from code.main import BibEntry, Figure, Paper, Section, render_latex
+from code.main import (
+    BibEntry,
+    Figure,
+    Paper,
+    PaperValidationError,
+    Section,
+    render_latex,
+    validate_paper,
+)
 
 
 def _paper(**overrides: object) -> Paper:
@@ -122,6 +130,162 @@ class RenderTests(unittest.TestCase):
         self.assertIn(r"\cite{key_1}", latex)
         self.assertIn(r"\ref{fig:fig-1}", latex)
         self.assertIn(r"\textbackslash{}input\{secret\}", latex)
+
+
+class ValidationTests(unittest.TestCase):
+    def test_missing_citation_gate(self) -> None:
+        paper = _paper(
+            sections=(
+                Section("introduction", "Introduction", cites=("ghost2020",)),
+            )
+        )
+
+        with self.assertRaisesRegex(
+            PaperValidationError,
+            r"section 'introduction' cites undeclared key 'ghost2020'",
+        ):
+            validate_paper(paper)
+        with self.assertRaisesRegex(
+            PaperValidationError,
+            r"section 'introduction' cites undeclared key 'ghost2020'",
+        ):
+            render_latex(paper)
+
+    def test_duplicate_figure_id_gate(self) -> None:
+        paper = _paper(
+            figures=(
+                Figure("duplicate", Path("figures/a.png"), "First."),
+                Figure("duplicate", Path("figures/b.png"), "Second."),
+            )
+        )
+
+        with self.assertRaisesRegex(
+            PaperValidationError, r"duplicate figure id: 'duplicate'"
+        ):
+            validate_paper(paper)
+
+    def test_duplicate_section_and_bibliography_keys(self) -> None:
+        with self.subTest("section"):
+            paper = _paper(
+                sections=(Section("intro", "First"), Section("intro", "Second"))
+            )
+            with self.assertRaisesRegex(
+                PaperValidationError, r"duplicate section id: 'intro'"
+            ):
+                validate_paper(paper)
+
+        with self.subTest("bibliography"):
+            paper = _paper(
+                bibliography=(
+                    BibEntry("key", {"title": "First", "year": "2026"}),
+                    BibEntry("key", {"title": "Second", "year": "2026"}),
+                )
+            )
+            with self.assertRaisesRegex(
+                PaperValidationError, r"duplicate bibliography key: 'key'"
+            ):
+                validate_paper(paper)
+
+    def test_empty_title_abstract_and_caption_gates(self) -> None:
+        cases = (
+            ("title", _paper(title="   "), r"title must be non-empty"),
+            ("abstract", _paper(abstract="\n\t"), r"abstract must be non-empty"),
+            (
+                "caption",
+                _paper(
+                    figures=(Figure("empty", Path("figures/empty.png"), "  "),)
+                ),
+                r"figure 'empty' caption must be non-empty",
+            ),
+        )
+        for label, paper, message in cases:
+            with self.subTest(label):
+                with self.assertRaisesRegex(PaperValidationError, message):
+                    validate_paper(paper)
+
+    def test_undeclared_placeholder_is_a_render_error(self) -> None:
+        citation_paper = _paper(
+            sections=(
+                Section(
+                    "intro",
+                    "Introduction",
+                    body="See [[cite:ghost]].",
+                ),
+            )
+        )
+        with self.assertRaisesRegex(
+            PaperValidationError,
+            r"section 'intro' body references undeclared citation 'ghost'",
+        ):
+            render_latex(citation_paper)
+
+        figure_paper = _paper(
+            sections=(
+                Section(
+                    "intro",
+                    "Introduction",
+                    body="See [[fig:ghost]].",
+                ),
+            )
+        )
+        with self.assertRaisesRegex(
+            PaperValidationError,
+            r"section 'intro' body references undeclared figure 'ghost'",
+        ):
+            render_latex(figure_paper)
+
+    def test_additional_structural_rejections_are_precise(self) -> None:
+        cases = (
+            (
+                "section id",
+                _paper(sections=(Section("bad id", "Title"),)),
+                r"invalid section id: 'bad id'",
+            ),
+            (
+                "section title",
+                _paper(sections=(Section("intro", "  "),)),
+                r"section 'intro' title must be non-empty",
+            ),
+            (
+                "figure suffix",
+                _paper(
+                    figures=(Figure("plot", Path("figures/plot.svg"), "Plot."),)
+                ),
+                r"figure 'plot' path has unsupported suffix: '.svg'",
+            ),
+            (
+                "figure reference",
+                _paper(
+                    sections=(
+                        Section("intro", "Introduction", figures=("missing",)),
+                    )
+                ),
+                r"section 'intro' references undeclared figure 'missing'",
+            ),
+            (
+                "bibliography key",
+                _paper(bibliography=(BibEntry("bad key", {"title": "T"}),)),
+                r"invalid bibliography key: 'bad key'",
+            ),
+            (
+                "entry type",
+                _paper(
+                    bibliography=(
+                        BibEntry("key", {"title": "T"}, entry_type="not a type"),
+                    )
+                ),
+                r"invalid bibliography entry type: 'not a type'",
+            ),
+            (
+                "field name",
+                _paper(bibliography=(BibEntry("key", {"bad field": "T"}),)),
+                r"invalid bibliography field name: 'bad field' on 'key'",
+            ),
+        )
+        for label, paper, message in cases:
+            with self.subTest(label):
+                with self.assertRaisesRegex(PaperValidationError, message):
+                    validate_paper(paper)
 
 
 if __name__ == "__main__":
