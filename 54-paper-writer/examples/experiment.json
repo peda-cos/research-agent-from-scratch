@@ -1,0 +1,13 @@
+{
+  "name": "sparsity",
+  "artifacts": [
+    {
+      "path": "figures/sparsity-accuracy.png",
+      "caption": "Fixture figure: accuracy as the sparsity budget increases."
+    },
+    {
+      "path": "figures/sparsity-latency.png",
+      "caption": "Fixture figure: step latency for the same sparsity sweep."
+    }
+  ]
+}

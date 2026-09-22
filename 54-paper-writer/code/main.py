@@ -9,10 +9,12 @@ machine-readable manifest as one atomic directory swap.
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import re
 import shutil
+import sys
 import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -610,3 +612,134 @@ class PaperWriter:
                 backup = None
         finally:
             shutil.rmtree(stage, ignore_errors=True)
+
+
+def _demo_paper(manifest_path: Path) -> Paper:
+    figures = read_experiment_manifest(manifest_path)
+    figure_ids = tuple(figure.id for figure in figures)
+    introduction_figures = figure_ids[:1]
+    results_figures = figure_ids[:2]
+    return Paper(
+        title="Sparse Attention: A Skeleton Demonstration",
+        authors=("Pedro Monteiro",),
+        abstract=(
+            "This demonstration paper exercises the skeleton contract: four "
+            "declared sections, injected experiment figures, three "
+            "bibliography keys, and a manifest written alongside the LaTeX "
+            "source."
+        ),
+        sections=(
+            Section(
+                "introduction",
+                "Introduction",
+                cites=("vaswani2017", "tay2020"),
+                figures=introduction_figures,
+                outline=(
+                    "The demonstration motivates sparse attention under a "
+                    "fixed compute budget."
+                ),
+            ),
+            Section(
+                "method",
+                "Method",
+                cites=("hooker2020",),
+                outline=(
+                    "The method section describes the declarative skeleton "
+                    "and its slots."
+                ),
+            ),
+            Section(
+                "results",
+                "Results",
+                cites=("tay2020",),
+                figures=results_figures,
+                outline=(
+                    "The results section exercises figure injection from the "
+                    "experiment manifest."
+                ),
+            ),
+            Section(
+                "conclusion",
+                "Conclusion",
+                outline=(
+                    "The conclusion records that structure is validated "
+                    "before prose is rendered."
+                ),
+            ),
+        ),
+        figures=tuple(figures),
+        bibliography=(
+            BibEntry(
+                "vaswani2017",
+                {
+                    "author": "Vaswani, Ashish and others",
+                    "title": "Attention Is All You Need",
+                    "booktitle": "Advances in Neural Information Processing Systems",
+                    "year": "2017",
+                },
+                entry_type="inproceedings",
+            ),
+            BibEntry(
+                "tay2020",
+                {
+                    "author": (
+                        "Tay, Yi and Dehghani, Mostafa and Bahri, Dara and "
+                        "Metzler, Donald"
+                    ),
+                    "title": "Efficient Transformers: A Survey",
+                    "journal": "arXiv preprint arXiv:2009.06732",
+                    "year": "2020",
+                },
+            ),
+            BibEntry(
+                "hooker2020",
+                {
+                    "author": "Hooker, Sara",
+                    "title": "The Hardware Lottery",
+                    "journal": "arXiv preprint arXiv:2009.06489",
+                    "year": "2020",
+                },
+            ),
+        ),
+    )
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Write a deterministic paper skeleton demonstration."
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=Path("demo-out"),
+        help="output directory (default: demo-out)",
+    )
+    parser.add_argument(
+        "--experiment",
+        type=Path,
+        default=Path("examples/experiment.json"),
+        help="experiment manifest (default: examples/experiment.json)",
+    )
+    args = parser.parse_args(argv)
+    output = cast(Path, args.output)
+    experiment = cast(Path, args.experiment)
+
+    try:
+        paper = _demo_paper(experiment)
+        PaperWriter().write(paper, output)
+    except PaperValidationError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+    citations = {key for section in paper.sections for key in section.cites}
+    print(f"sections: {len(paper.sections)}")
+    print(f"figures: {len(paper.figures)}")
+    print(f"citations: {len(citations)}")
+    print("wrote paper.tex")
+    print("wrote references.bib")
+    print("wrote manifest.json")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
