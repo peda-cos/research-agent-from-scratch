@@ -177,6 +177,15 @@ class ValidationTests(unittest.TestCase):
         ):
             render_latex(paper)
 
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / "out"
+            with self.assertRaisesRegex(
+                PaperValidationError,
+                r"section 'introduction' cites undeclared key 'ghost2020'",
+            ):
+                PaperWriter().write(paper, output)
+            self.assertFalse(output.exists())
+
     def test_duplicate_figure_id_gate(self) -> None:
         paper = _paper(
             figures=(
