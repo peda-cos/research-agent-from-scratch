@@ -11,7 +11,7 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import Protocol
 
@@ -279,3 +279,123 @@ class DeterministicCritic:
             round=round,
             reason=reason,
         )
+
+
+def _slugify(text: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", text.casefold()).strip("-")
+    return slug or "section"
+
+
+def _unique_slug(base: str, existing: set[str]) -> str:
+    candidate = base
+    suffix = 2
+    while candidate in existing:
+        candidate = f"{base}-{suffix}"
+        suffix += 1
+    return candidate
+
+
+def _next_ref(prefix: str, existing: Sequence[str]) -> str:
+    number = len(existing) + 1
+    candidate = f"{prefix}{number}"
+    taken = set(existing)
+    while candidate in taken:
+        number += 1
+        candidate = f"{prefix}{number}"
+    return candidate
+
+
+def _resolve_index(sections: Sequence[Section], target: str) -> int | None:
+    for index, section in enumerate(sections):
+        if section.id == target:
+            return index
+    wanted = _normalise_title(target)
+    for index, section in enumerate(sections):
+        if _normalise_title(section.title) == wanted:
+            return index
+    return None
+
+
+def _append_body(body: str, edit: str) -> str:
+    return f"{body.rstrip()}\n\n{edit}" if body.strip() else edit
+
+
+class DeterministicReviser:
+    """Applies suggestions as targeted appends and structured evidence refs."""
+
+    def revise(self, draft: Paper, suggestions: Sequence[Suggestion]) -> Paper:
+        sections: list[Section] = list(draft.sections)
+        originality_tag = draft.originality_tag
+
+        for suggestion in suggestions:
+            if suggestion.dimension == "novelty":
+                if suggestion.target != "metadata:originality_tag":
+                    raise RevisionError(
+                        "novelty suggestions must target metadata:originality_tag"
+                    )
+                tag = suggestion.edit.casefold()
+                if tag not in ORIGINALITY_TAGS:
+                    raise RevisionError(
+                        f"unknown originality tag: {suggestion.edit!r}"
+                    )
+                originality_tag = tag
+                continue
+
+            index = _resolve_index(sections, suggestion.target)
+            if index is None:
+                canonical = {
+                    "methodology": "method",
+                    "related_work": "related work",
+                }.get(suggestion.dimension)
+                if canonical is None or _normalise_title(suggestion.target) != canonical:
+                    raise RevisionError(
+                        f"suggestion targets unknown section: {suggestion.target!r}"
+                    )
+                section_id = _unique_slug(
+                    _slugify(suggestion.target),
+                    {section.id for section in sections},
+                )
+                sections.append(
+                    Section(section_id, suggestion.target, body=suggestion.edit)
+                )
+                continue
+
+            section = sections[index]
+            body = _append_body(section.body, suggestion.edit)
+            figure_refs = section.figure_refs
+            citation_refs = section.citation_refs
+            if suggestion.dimension == "evidence":
+                if not figure_refs:
+                    figure_refs = (
+                        *figure_refs,
+                        _next_ref(f"fig:{section.id}-", figure_refs),
+                    )
+                elif not citation_refs:
+                    citation_refs = (
+                        *citation_refs,
+                        _next_ref(f"cite:{section.id}-", citation_refs),
+                    )
+                else:
+                    figure_refs = (
+                        *figure_refs,
+                        _next_ref(f"fig:{section.id}-", figure_refs),
+                    )
+            sections[index] = replace(
+                section,
+                body=body,
+                figure_refs=figure_refs,
+                citation_refs=citation_refs,
+            )
+
+        return Paper(
+            title=draft.title,
+            abstract=draft.abstract,
+            sections=tuple(sections),
+            originality_tag=originality_tag,
+        )
+
+
+def make_deterministic_critic_pair() -> tuple[DeterministicCritic, DeterministicReviser]:
+    """Return the shipped critic and its matching deterministic reviser."""
+
+    return DeterministicCritic(), DeterministicReviser()
