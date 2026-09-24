@@ -132,3 +132,150 @@ class Reviser(Protocol):
     """Applies structured suggestions and returns a new draft."""
 
     def revise(self, draft: Paper, suggestions: Sequence[Suggestion]) -> Paper: ...
+
+
+CLARITY_EDIT = (
+    "This revision states the section's claim first, defines each technical term "
+    "on first use, and separates the argument into short, verifiable steps that "
+    "a reader can follow without external notes."
+)
+METHOD_EDIT = (
+    "The method fixes the dataset, the baseline, and the evaluation protocol "
+    "before any result is reported, then records each run with a seed and a "
+    "configuration hash so another group can reproduce the comparison."
+)
+RELATED_EDIT = (
+    "The related-work review groups prior systems by the problem they solve, "
+    "states how each one differs from this draft, and names the closest baseline "
+    "that the experiments must beat."
+)
+EVIDENCE_EDIT = (
+    "The section points to the figure and citation that support its main claim "
+    "so a reader can check the evidence without searching the appendix."
+)
+
+
+def _word_count(text: str) -> int:
+    return len(re.findall(r"\b\w+\b", text))
+
+
+def _normalise_title(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", text.casefold()).strip()
+
+
+def _find_section(paper: Paper, title: str) -> Section | None:
+    wanted = _normalise_title(title)
+    return next(
+        (section for section in paper.sections if _normalise_title(section.title) == wanted),
+        None,
+    )
+
+
+def _section_body_score(section: Section | None) -> float:
+    if section is None:
+        return 0.0
+    return min(10.0, _word_count(section.body) / 4.0)
+
+
+def _score_paper(paper: Paper) -> dict[str, float]:
+    section_count = len(paper.sections)
+    average_words = (
+        sum(_word_count(section.body) for section in paper.sections) / section_count
+        if section_count
+        else 0.0
+    )
+    clarity = min(10.0, average_words / 12.0)
+    novelty = {
+        "low": 2.0,
+        "medium": 5.0,
+        "high": 10.0,
+    }.get(paper.originality_tag.strip().casefold(), 0.0)
+    figure_coverage = (
+        sum(1 for section in paper.sections if section.figure_refs) / section_count
+        if section_count
+        else 0.0
+    )
+    citation_coverage = (
+        sum(1 for section in paper.sections if section.citation_refs) / section_count
+        if section_count
+        else 0.0
+    )
+    evidence = min(10.0, 10.0 * (0.6 * figure_coverage + 0.4 * citation_coverage))
+    methodology = _section_body_score(_find_section(paper, "Method"))
+    related_work = _section_body_score(_find_section(paper, "Related Work"))
+
+    values = {
+        "clarity": clarity,
+        "novelty": novelty,
+        "evidence": evidence,
+        "methodology": methodology,
+        "related_work": related_work,
+    }
+    return {dimension: round(values[dimension], 3) for dimension in DIMENSIONS}
+
+
+class DeterministicCritic:
+    """Scores structural signals and proposes edits that move them upward."""
+
+    def critique(self, draft: Paper, round: int) -> Critique:
+        scores = _score_paper(draft)
+        suggestions: list[Suggestion] = []
+
+        if scores["clarity"] < 10.0:
+            suggestions.extend(
+                Suggestion("clarity", section.id, CLARITY_EDIT)
+                for section in draft.sections
+            )
+
+        if scores["novelty"] < 10.0:
+            suggestions.append(
+                Suggestion("novelty", "metadata:originality_tag", "high")
+            )
+
+        if scores["evidence"] < 10.0:
+            for section in draft.sections:
+                if not section.figure_refs:
+                    suggestions.append(
+                        Suggestion("evidence", section.id, EVIDENCE_EDIT)
+                    )
+                if not section.citation_refs:
+                    suggestions.append(
+                        Suggestion("evidence", section.id, EVIDENCE_EDIT)
+                    )
+
+        if scores["methodology"] < 10.0:
+            method = _find_section(draft, "Method")
+            suggestions.append(
+                Suggestion(
+                    "methodology",
+                    method.id if method is not None else "Method",
+                    METHOD_EDIT,
+                )
+            )
+
+        if scores["related_work"] < 10.0:
+            related = _find_section(draft, "Related Work")
+            suggestions.append(
+                Suggestion(
+                    "related_work",
+                    related.id if related is not None else "Related Work",
+                    RELATED_EDIT,
+                )
+            )
+
+        below_ceiling = [
+            f"{dimension}={scores[dimension]:.3f}"
+            for dimension in DIMENSIONS
+            if scores[dimension] < 10.0
+        ]
+        reason = (
+            "all dimensions at ceiling"
+            if not below_ceiling
+            else f"below ceiling: {', '.join(below_ceiling)}"
+        )
+        return Critique(
+            scores=scores,
+            suggestions=tuple(suggestions),
+            round=round,
+            reason=reason,
+        )
