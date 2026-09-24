@@ -8,10 +8,13 @@ stopping rules, so a critic and a reviser never share mutable state.
 
 from __future__ import annotations
 
+import argparse
+import json
 import math
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
+from pathlib import Path
 from types import MappingProxyType
 from typing import Protocol
 
@@ -532,3 +535,194 @@ class CriticLoop:
             previous_mean = mean
 
         raise CriticLoopError("critic loop exited without a verdict")
+
+
+def build_demo_paper() -> Paper:
+    """Build the synthetic draft used by the CLI and the convergence tests."""
+
+    return Paper(
+        title="Critic Loop: A Deterministic Draft",
+        abstract=(
+            "A synthetic paper used to demonstrate structured critique and "
+            "bounded revision. It makes no scientific claims."
+        ),
+        sections=(
+            Section(
+                id="introduction",
+                title="Introduction",
+                body=(
+                    "A paper draft is a set of claims that a reader must be able "
+                    "to check. This draft treats revision as a controlled loop: a "
+                    "critic scores the current text, a reviser applies only the "
+                    "requested edits, and the harness records each round before "
+                    "deciding whether to continue."
+                ),
+            ),
+            Section(
+                id="results",
+                title="Results",
+                body=(
+                    "The demonstration uses a small synthetic draft. It contains "
+                    "no real experiments. The scores therefore describe the "
+                    "presence of structural evidence, not scientific quality. The "
+                    "trace makes each change observable, including the rounds "
+                    "where a dimension stalls."
+                ),
+            ),
+            Section(
+                id="discussion",
+                title="Discussion",
+                body=(
+                    "Convergence is a property of the loop, not of the prose "
+                    "alone. A critic that always approves stops immediately; a "
+                    "critic that never approves spends the full budget. The useful "
+                    "critic moves the score vector toward the target and exposes "
+                    "when it cannot."
+                ),
+            ),
+        ),
+        originality_tag="medium",
+    )
+
+
+def paper_to_dict(paper: Paper) -> dict[str, object]:
+    """Serialize the paper contract without depending on dataclass internals."""
+
+    return {
+        "abstract": paper.abstract,
+        "originality_tag": paper.originality_tag,
+        "sections": [
+            {
+                "body": section.body,
+                "citation_refs": list(section.citation_refs),
+                "figure_refs": list(section.figure_refs),
+                "id": section.id,
+                "title": section.title,
+            }
+            for section in paper.sections
+        ],
+        "title": paper.title,
+    }
+
+
+def trace_event_to_dict(event: TraceEvent) -> dict[str, object]:
+    """Serialize one trace event with the five dimensions in canonical order."""
+
+    return {
+        "improvement": event.improvement,
+        "mean_score": event.mean_score,
+        "round": event.round,
+        "scores": {
+            dimension: event.scores[dimension] for dimension in DIMENSIONS
+        },
+        "suggestion_count": event.suggestion_count,
+        "verdict": event.verdict,
+    }
+
+
+def write_json(path: Path, payload: Mapping[str, object]) -> None:
+    path.write_text(
+        json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+
+
+def _trace_payload(result: LoopResult, loop: CriticLoop) -> dict[str, object]:
+    return {
+        "config": {
+            "max_rounds": loop.max_rounds,
+            "plateau_epsilon": loop.plateau_epsilon,
+            "target_score": loop.target_score,
+        },
+        "converged": result.converged,
+        "final_scores": {
+            dimension: result.final_scores[dimension]
+            for dimension in DIMENSIONS
+        },
+        "rounds": result.rounds,
+        "trace": [trace_event_to_dict(event) for event in result.trace],
+        "verdict": result.verdict,
+    }
+
+
+def _format_trace(result: LoopResult) -> str:
+    header = (
+        f"{'round':>5} {'clarity':>8} {'novelty':>8} {'evidence':>9} "
+        f"{'methodology':>12} {'related_work':>13} {'mean':>7} "
+        f"{'suggestions':>12} verdict"
+    )
+    lines = [header]
+    for event in result.trace:
+        lines.append(
+            f"{event.round:>5} {event.scores['clarity']:>8.3f} "
+            f"{event.scores['novelty']:>8.3f} {event.scores['evidence']:>9.3f} "
+            f"{event.scores['methodology']:>12.3f} "
+            f"{event.scores['related_work']:>13.3f} "
+            f"{event.mean_score:>7.3f} {event.suggestion_count:>12} "
+            f"{event.verdict}"
+        )
+    return "\n".join(lines)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Run the deterministic critic/reviser pair and write its trace."
+        )
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=Path("demo-out"),
+        help="directory for trace.json and final-draft.json (default: demo-out)",
+    )
+    parser.add_argument(
+        "--target",
+        type=float,
+        default=8.0,
+        help="score every dimension must reach (default: 8.0)",
+    )
+    parser.add_argument(
+        "--epsilon",
+        type=float,
+        default=0.1,
+        help="mean-improvement threshold for plateau detection (default: 0.1)",
+    )
+    parser.add_argument(
+        "--max-rounds",
+        type=int,
+        default=5,
+        help="hard round budget (default: 5)",
+    )
+    args = parser.parse_args(argv)
+
+    critic, reviser = make_deterministic_critic_pair()
+    try:
+        loop = CriticLoop(
+            critic=critic,
+            reviser=reviser,
+            target_score=args.target,
+            plateau_epsilon=args.epsilon,
+            max_rounds=args.max_rounds,
+        )
+    except CriticLoopError as exc:
+        parser.error(str(exc))
+
+    result = loop.run(build_demo_paper())
+    output = Path(args.output)
+    output.mkdir(parents=True, exist_ok=True)
+    write_json(output / "trace.json", _trace_payload(result, loop))
+    write_json(output / "final-draft.json", paper_to_dict(result.draft))
+
+    print(_format_trace(result))
+    print(f"verdict: {result.verdict}")
+    print(f"rounds: {result.rounds}")
+    print(f"sections: {len(result.draft.sections)}")
+    print(f"originality_tag: {result.draft.originality_tag}")
+    print("wrote trace.json")
+    print("wrote final-draft.json")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
