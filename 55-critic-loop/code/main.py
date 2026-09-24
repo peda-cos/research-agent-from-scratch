@@ -399,3 +399,136 @@ def make_deterministic_critic_pair() -> tuple[DeterministicCritic, Deterministic
     """Return the shipped critic and its matching deterministic reviser."""
 
     return DeterministicCritic(), DeterministicReviser()
+
+
+@dataclass(frozen=True, slots=True)
+class TraceEvent:
+    """One round's score vector and the convergence verdict it produced."""
+
+    round: int
+    scores: Mapping[str, float]
+    mean_score: float
+    improvement: float | None
+    suggestion_count: int
+    verdict: str
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "scores", MappingProxyType(dict(self.scores)))
+
+
+@dataclass(frozen=True, slots=True)
+class LoopResult:
+    """The final draft and the complete audit trail of its revisions."""
+
+    draft: Paper
+    trace: tuple[TraceEvent, ...]
+    verdict: str
+
+    def __post_init__(self) -> None:
+        if not self.trace:
+            raise CriticLoopError("LoopResult requires at least one trace event")
+        if self.verdict not in FINAL_VERDICTS:
+            raise CriticLoopError(f"unknown final verdict: {self.verdict!r}")
+        object.__setattr__(self, "trace", tuple(self.trace))
+
+    @property
+    def rounds(self) -> int:
+        return len(self.trace)
+
+    @property
+    def final_scores(self) -> Mapping[str, float]:
+        return self.trace[-1].scores
+
+    @property
+    def converged(self) -> bool:
+        return self.verdict in {"target", "plateau"}
+
+
+@dataclass(frozen=True, slots=True)
+class CriticLoop:
+    """Owns the round counter, trace, and the three ordered stopping rules."""
+
+    critic: Critic
+    reviser: Reviser
+    target_score: float = 8.0
+    plateau_epsilon: float = 0.1
+    max_rounds: int = 5
+
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.target_score, bool)
+            or not math.isfinite(float(self.target_score))
+            or not 0.0 <= float(self.target_score) <= 10.0
+        ):
+            raise CriticLoopError("target_score must be in [0, 10]")
+        if (
+            isinstance(self.plateau_epsilon, bool)
+            or not math.isfinite(float(self.plateau_epsilon))
+            or not 0.0 <= float(self.plateau_epsilon) <= 10.0
+        ):
+            raise CriticLoopError("plateau_epsilon must be in [0, 10]")
+        if isinstance(self.max_rounds, bool) or self.max_rounds < 1:
+            raise CriticLoopError("max_rounds must be >= 1")
+
+    def run(self, draft: Paper) -> LoopResult:
+        previous_mean: float | None = None
+        plateau_streak = 0
+        current = draft
+        trace: list[TraceEvent] = []
+
+        for round_number in range(1, self.max_rounds + 1):
+            critique = self.critic.critique(current, round_number)
+            if critique.round != round_number:
+                raise CriticLoopError(
+                    f"critic returned round {critique.round}, "
+                    f"expected {round_number}"
+                )
+
+            mean = sum(
+                critique.scores[dimension] for dimension in DIMENSIONS
+            ) / len(DIMENSIONS)
+            improvement = (
+                None if previous_mean is None else mean - previous_mean
+            )
+            if improvement is not None:
+                plateau_streak = (
+                    plateau_streak + 1
+                    if improvement < self.plateau_epsilon
+                    else 0
+                )
+
+            if all(
+                critique.scores[dimension] >= self.target_score
+                for dimension in DIMENSIONS
+            ):
+                verdict = "target"
+            elif plateau_streak >= 2:
+                verdict = "plateau"
+            elif round_number >= self.max_rounds:
+                verdict = "budget"
+            else:
+                verdict = "continue"
+
+            trace.append(
+                TraceEvent(
+                    round=round_number,
+                    scores=critique.scores,
+                    mean_score=round(mean, 3),
+                    improvement=(
+                        None if improvement is None else round(improvement, 3)
+                    ),
+                    suggestion_count=len(critique.suggestions),
+                    verdict=verdict,
+                )
+            )
+            if verdict != "continue":
+                return LoopResult(
+                    draft=current,
+                    trace=tuple(trace),
+                    verdict=verdict,
+                )
+
+            current = self.reviser.revise(current, critique.suggestions)
+            previous_mean = mean
+
+        raise CriticLoopError("critic loop exited without a verdict")
