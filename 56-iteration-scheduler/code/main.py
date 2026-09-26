@@ -7,11 +7,14 @@ user-supplied asynchronous callables; the shipped runner is deterministic.
 
 from __future__ import annotations
 
+import argparse
 import asyncio
+import json
 import math
 from collections import deque
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from types import MappingProxyType
 from typing import TypeAlias
 
@@ -440,7 +443,7 @@ class IterationScheduler:
                         hypothesis.id,
                         {"ucb": score, "queue_depth": len(self._queues[branch])},
                     )
-                    task = asyncio.create_task(self._runner(hypothesis))
+                    task = asyncio.create_task(self._run_hypothesis(hypothesis))
                     tasks[task] = (hypothesis, dispatch_sequence)
                     dispatch_sequence += 1
                     started += 1
@@ -662,6 +665,9 @@ class IterationScheduler:
             )
         return result
 
+    async def _run_hypothesis(self, hypothesis: Hypothesis) -> Result:
+        return await self._runner(hypothesis)
+
     def _validated_follow_ups(
         self, result: Result, produced: Sequence[Hypothesis]
     ) -> tuple[Hypothesis, ...]:
@@ -682,3 +688,268 @@ class IterationScheduler:
                 raise SchedulerError(f"expander reused hypothesis id: {hypothesis.id}")
             batch_ids.add(hypothesis.id)
         return tuple(candidates)
+
+
+def make_deterministic_runner(
+    *, default_delay_ms: float = 5.0, default_reward: float = 0.5
+) -> ExperimentRunner:
+    """Return an async runner whose reward and delay come from the payload."""
+
+    base_delay = _require_finite_number(
+        default_delay_ms, "default_delay_ms", minimum=0.0
+    )
+    base_reward = _require_unit_number(default_reward, "default_reward")
+
+    async def run(hypothesis: Hypothesis) -> Result:
+        reward = _require_unit_number(
+            hypothesis.payload.get("reward", base_reward),
+            f"hypothesis {hypothesis.id} reward",
+        )
+        delay_ms = _require_finite_number(
+            hypothesis.payload.get("delay_ms", base_delay),
+            f"hypothesis {hypothesis.id} delay_ms",
+            minimum=0.0,
+        )
+        await asyncio.sleep(delay_ms / 1000.0)
+        return Result(
+            hypothesis_id=hypothesis.id,
+            branch=hypothesis.branch,
+            reward=reward,
+            payload={"delay_ms": delay_ms},
+        )
+
+    return run
+
+
+def make_deterministic_expander(*, reward_step: float = 0.1) -> Expander:
+    """Return two decaying follow-ups for a high-yield result."""
+
+    step = _require_unit_number(reward_step, "reward_step")
+
+    def expand(result: Result) -> list[Hypothesis]:
+        raw_generation = result.payload.get("generation", 0)
+        if isinstance(raw_generation, bool) or not isinstance(raw_generation, int):
+            raise SchedulerError("generation payload must be an integer")
+        if raw_generation < 0:
+            raise SchedulerError("generation payload must be non-negative")
+        generation = raw_generation + 1
+        return [
+            Hypothesis(
+                id=f"{result.hypothesis_id}.f{index}",
+                branch=result.branch,
+                payload={
+                    "reward": max(0.0, result.reward - step * index),
+                    "parent": result.hypothesis_id,
+                    "generation": generation,
+                },
+            )
+            for index in (1, 2)
+        ]
+
+    return expand
+
+
+def _json_number(value: float, name: str) -> float:
+    return round(_require_finite_number(value, name), 6)
+
+
+def _json_score(value: float) -> float | None:
+    if math.isinf(value):
+        return None
+    return _json_number(value, "ucb score")
+
+
+def _normalise_detail(value: object) -> object:
+    if value is None or isinstance(value, str) or isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            return None
+        return round(value, 6)
+    if isinstance(value, Mapping):
+        return {
+            str(key): _normalise_detail(nested)
+            for key, nested in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_normalise_detail(nested) for nested in value]
+    raise SchedulerError(f"trace detail value is not JSON-compatible: {type(value).__name__}")
+
+
+def trace_event_to_dict(event: TraceEvent) -> dict[str, object]:
+    return {
+        "seq": event.seq,
+        "kind": event.kind,
+        "branch": event.branch,
+        "hypothesis_id": event.hypothesis_id,
+        "occupancy": event.occupancy,
+        "scores": {
+            branch: _json_score(score) for branch, score in event.scores.items()
+        },
+        "detail": {
+            key: _normalise_detail(value) for key, value in event.detail.items()
+        },
+    }
+
+
+def paper_trigger_to_dict(trigger: PaperTrigger) -> dict[str, object]:
+    return {
+        "event": "paper.trigger",
+        "branch": trigger.branch,
+        "mean_reward": _json_number(trigger.mean_reward, "trigger mean_reward"),
+        "runs": trigger.runs,
+        "hypothesis_id": trigger.hypothesis_id,
+    }
+
+
+def branch_report_to_dict(branch: BranchReport) -> dict[str, object]:
+    return {
+        "branch": branch.branch,
+        "runs": branch.runs,
+        "reward_sum": _json_number(branch.reward_sum, "branch reward_sum"),
+        "mean_reward": _json_number(branch.mean_reward, "branch mean_reward"),
+        "ucb": _json_score(branch.ucb),
+        "pruned": branch.pruned,
+    }
+
+
+def report_to_dict(report: ScheduleReport) -> dict[str, object]:
+    return {
+        "stop_reason": report.stop_reason,
+        "experiments_started": report.experiments_started,
+        "experiments_run": report.experiments_run,
+        "follow_ups_enqueued": report.follow_ups_enqueued,
+        "hypotheses_remaining": report.hypotheses_remaining,
+        "elapsed_s": _json_number(report.elapsed_s, "elapsed_s"),
+        "branches": [
+            branch_report_to_dict(branch) for branch in report.branches.values()
+        ],
+        "paper_triggers": [
+            paper_trigger_to_dict(trigger) for trigger in report.paper_triggers
+        ],
+        "trace": [trace_event_to_dict(event) for event in report.events],
+    }
+
+
+def write_json(path: Path, payload: Mapping[str, object]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(
+        payload, sort_keys=True, indent=2, allow_nan=False
+    )
+    path.write_text(text + "\n", encoding="utf-8")
+
+
+def build_demo_scheduler(
+    *,
+    slots: int = DEFAULT_SLOTS,
+    max_experiments: int = 12,
+    max_seconds: float = 30.0,
+    delay_ms: float = 5.0,
+) -> IterationScheduler:
+    """Build the deterministic three-branch demonstration scheduler."""
+
+    hypotheses = [
+        Hypothesis("cal-1", "calibration", {"reward": 0.86}),
+        Hypothesis("ret-1", "retrieval", {"reward": 0.12}),
+        Hypothesis("dec-1", "decoding", {"reward": 0.55}),
+        Hypothesis("cal-2", "calibration", {"reward": 0.90}),
+        Hypothesis("ret-2", "retrieval", {"reward": 0.08}),
+        Hypothesis("dec-2", "decoding", {"reward": 0.66}),
+        Hypothesis("cal-3", "calibration", {"reward": 0.82}),
+        Hypothesis("ret-3", "retrieval", {"reward": 0.10}),
+    ]
+    return IterationScheduler(
+        hypotheses,
+        make_deterministic_runner(default_delay_ms=delay_ms),
+        slots=slots,
+        max_experiments=max_experiments,
+        max_seconds=max_seconds,
+        expander=make_deterministic_expander(),
+    )
+
+
+def _format_report(report: ScheduleReport) -> str:
+    lines = [
+        f"{'branch':<14} {'runs':>4} {'mean':>8} {'ucb':>9}  status",
+    ]
+    for branch in report.branches.values():
+        ucb = "inf" if math.isinf(branch.ucb) else f"{branch.ucb:.3f}"
+        status = "pruned" if branch.pruned else "active"
+        lines.append(
+            f"{branch.branch:<14} {branch.runs:>4} {branch.mean_reward:>8.3f} "
+            f"{ucb:>9}  {status}"
+        )
+    lines.append(
+        f"experiments: {report.experiments_run} run / "
+        f"{report.experiments_started} started"
+    )
+    lines.append(f"follow-ups enqueued: {report.follow_ups_enqueued}")
+    lines.append(f"hypotheses remaining: {report.hypotheses_remaining}")
+    lines.append(f"paper triggers: {len(report.paper_triggers)}")
+    for trigger in report.paper_triggers:
+        lines.append(
+            f"  {trigger.branch}: mean={trigger.mean_reward:.3f} "
+            f"at {trigger.hypothesis_id}"
+        )
+    lines.append(f"stop_reason: {report.stop_reason}")
+    return "\n".join(lines)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=Path("demo-out"),
+        help="directory for trace.json and report.json",
+    )
+    parser.add_argument("--slots", type=int, default=DEFAULT_SLOTS)
+    parser.add_argument("--max-experiments", type=int, default=12)
+    parser.add_argument("--max-seconds", type=float, default=30.0)
+    parser.add_argument("--delay-ms", type=float, default=5.0)
+    args = parser.parse_args(argv)
+
+    output = Path(args.output)
+    slots = int(args.slots)
+    max_experiments = int(args.max_experiments)
+    max_seconds = float(args.max_seconds)
+    delay_ms = float(args.delay_ms)
+    scheduler = build_demo_scheduler(
+        slots=slots,
+        max_experiments=max_experiments,
+        max_seconds=max_seconds,
+        delay_ms=delay_ms,
+    )
+    report = asyncio.run(scheduler.run())
+
+    config: dict[str, object] = {
+        "slots": slots,
+        "exploration_c": DEFAULT_EXPLORATION_C,
+        "paper_threshold": DEFAULT_PAPER_THRESHOLD,
+        "prune_floor": DEFAULT_PRUNE_FLOOR,
+        "prune_after_runs": DEFAULT_PRUNE_AFTER_RUNS,
+        "max_experiments": max_experiments,
+        "max_seconds": max_seconds,
+        "delay_ms": delay_ms,
+        "initial_hypotheses": 8,
+    }
+    write_json(
+        output / "trace.json",
+        {
+            "config": config,
+            "events": [trace_event_to_dict(event) for event in report.events],
+            "paper_triggers": [
+                paper_trigger_to_dict(trigger)
+                for trigger in report.paper_triggers
+            ],
+        },
+    )
+    write_json(output / "report.json", report_to_dict(report))
+    print(_format_report(report))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
