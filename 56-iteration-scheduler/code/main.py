@@ -239,9 +239,9 @@ class BranchReport:
         object.__setattr__(
             self, "mean_reward", _require_unit_number(self.mean_reward, "report mean_reward")
         )
-        ucb = _require_finite_number(self.ucb, "report ucb", minimum=0.0) if math.isfinite(
-            self.ucb
-        ) else float(self.ucb)
+        if isinstance(self.ucb, bool) or not isinstance(self.ucb, (int, float)):
+            raise SchedulerError("report ucb must be a number")
+        ucb = float(self.ucb)
         if math.isnan(ucb) or ucb == -math.inf:
             raise SchedulerError("report ucb must be finite or +inf")
         object.__setattr__(self, "ucb", ucb)
