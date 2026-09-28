@@ -361,3 +361,35 @@ def _run_scheduler(hypotheses: Sequence[Any]) -> Any:
     )
     return asyncio.run(scheduler.run())
 
+
+def pick_best_branch(report: Any) -> Any:
+    """Pick the trigger with the highest mean reward across all branches.
+
+    Ties break alphabetically by branch id. The returned object is the stored
+    upstream ``PaperTrigger``, not a reconstructed copy.
+    """
+
+    if not isinstance(report, ScheduleReport):
+        raise BestResultError("report must be a ScheduleReport")
+    triggers = tuple(report.paper_triggers)
+    if not triggers:
+        raise NoTriggerError("scheduler emitted no paper triggers")
+
+    best_by_branch: dict[str, Any] = {}
+    for trigger in triggers:
+        if not isinstance(trigger, PaperTrigger):
+            raise BestResultError("paper_triggers must contain PaperTriggers")
+        if trigger.branch not in report.branches:
+            raise BestResultError(
+                f"paper trigger names an unknown branch: {trigger.branch}"
+            )
+        current = best_by_branch.get(trigger.branch)
+        if current is None or trigger.mean_reward > current.mean_reward:
+            best_by_branch[trigger.branch] = trigger
+
+    winner = min(
+        best_by_branch,
+        key=lambda branch: (-best_by_branch[branch].mean_reward, branch),
+    )
+    return best_by_branch[winner]
+
