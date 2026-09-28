@@ -393,3 +393,60 @@ def pick_best_branch(report: Any) -> Any:
     )
     return best_by_branch[winner]
 
+
+def _originality_tag(mean_reward: float) -> str:
+    """Map the trigger reward onto the critic's three originality tags."""
+
+    if isinstance(mean_reward, bool) or not isinstance(mean_reward, (int, float)):
+        raise DemoError("mean_reward must be a number")
+    value = float(mean_reward)
+    if not math.isfinite(value) or not 0.0 <= value <= 1.0:
+        raise DemoError("mean_reward must be finite and in [0, 1]")
+    if value >= 0.8:
+        return "high"
+    if value >= 0.6:
+        return "medium"
+    return "low"
+
+
+def build_mini_paper(trigger: Any) -> Any:
+    """Build the two-section draft the critic loop will revise."""
+
+    if not isinstance(trigger, PaperTrigger):
+        raise DemoError("trigger must be a PaperTrigger")
+    abstract = (
+        f"Branch {trigger.branch} produced the best scheduled reward "
+        f"({trigger.mean_reward:.3f}) across {trigger.runs} run(s). "
+        "This draft is synthetic and makes no scientific claim."
+    )
+    introduction = (
+        f"The scheduler selected branch {trigger.branch} after "
+        f"{trigger.runs} run(s), with a paper-trigger mean reward of "
+        f"{trigger.mean_reward:.3f}. This draft is synthetic: it exists to "
+        "exercise the critic contract, not to report a scientific finding."
+    )
+    results = (
+        f"The selected trigger came from hypothesis {trigger.hypothesis_id}. "
+        "Its reward is a deterministic fixture value defined by the demo, not "
+        "a benchmark measurement. The critic will add structural evidence "
+        "references; those references are also synthetic."
+    )
+    return MiniPaper(
+        title=f"Best Scheduled Branch: {trigger.branch}",
+        abstract=abstract,
+        sections=(
+            MiniSection("introduction", "Introduction", body=introduction),
+            MiniSection("results", "Results", body=results),
+        ),
+        originality_tag=_originality_tag(trigger.mean_reward),
+    )
+
+
+def run_critic_loop(draft: Any) -> Any:
+    """Run the upstream deterministic critic/reviser pair to a verdict."""
+
+    if not isinstance(draft, MiniPaper):
+        raise DemoError("draft must be a MiniPaper")
+    critic, reviser = make_deterministic_critic_pair()
+    return CriticLoop(critic, reviser).run(draft)
+
