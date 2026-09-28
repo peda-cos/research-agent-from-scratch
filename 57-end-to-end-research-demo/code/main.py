@@ -245,3 +245,119 @@ def _critic_payload(result: Any) -> dict[str, object]:
         "trace": trace,
         "verdict": str(result.verdict),
     }
+
+
+def _payload_number(
+    payload: Mapping[str, object],
+    key: str,
+    default: float,
+    *,
+    minimum: float | None = None,
+) -> float:
+    """Read a finite numeric payload field, rejecting bools and strings."""
+
+    value = payload.get(key, default)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise DemoError(f"hypothesis payload '{key}' must be a number")
+    number = float(value)
+    if not math.isfinite(number):
+        raise DemoError(f"hypothesis payload '{key}' must be finite")
+    if minimum is not None and number < minimum:
+        raise DemoError(f"hypothesis payload '{key}' must be >= {minimum}")
+    return number
+
+
+def _payload_int(
+    payload: Mapping[str, object], key: str, default: int, *, minimum: int = 0
+) -> int:
+    value = payload.get(key, default)
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise DemoError(f"hypothesis payload '{key}' must be an integer")
+    if value < minimum:
+        raise DemoError(f"hypothesis payload '{key}' must be >= {minimum}")
+    return value
+
+
+def seed_hypotheses() -> tuple[Any, ...]:
+    """Return the three fixed seed hypotheses, one per research branch."""
+
+    return (
+        Hypothesis(
+            "sparse-1",
+            "sparse",
+            {"reward": 0.72, "delay_ms": 12.0, "generation": 0},
+        ),
+        Hypothesis(
+            "quant-1",
+            "quant",
+            {"reward": 0.78, "delay_ms": 8.0, "generation": 0},
+        ),
+        Hypothesis(
+            "distill-1",
+            "distill",
+            {"reward": 0.81, "delay_ms": 4.0, "generation": 0},
+        ),
+    )
+
+
+def follow_up_hypothesis(seed: Any) -> Any:
+    """Return the deterministic one-step follow-up for one seed trial."""
+
+    if not isinstance(seed, Hypothesis):
+        raise DemoError("seed must be a Hypothesis")
+    reward = _payload_number(seed.payload, "reward", 0.5)
+    delay_ms = _payload_number(seed.payload, "delay_ms", 5.0, minimum=0.0)
+    return Hypothesis(
+        f"{seed.id}.f1",
+        seed.branch,
+        {
+            "reward": max(0.0, reward - 0.08),
+            "delay_ms": delay_ms,
+            "generation": 1,
+        },
+    )
+
+
+def demo_hypotheses() -> tuple[Any, ...]:
+    """Return the six scheduled trials: seed then follow-up per branch."""
+
+    seeds = seed_hypotheses()
+    return tuple(
+        hypothesis
+        for seed in seeds
+        for hypothesis in (seed, follow_up_hypothesis(seed))
+    )
+
+
+async def run_hypothesis(hypothesis: Any) -> Any:
+    """Deterministic experiment runner: payload reward plus a fixed delay."""
+
+    if not isinstance(hypothesis, Hypothesis):
+        raise DemoError("hypothesis must be a Hypothesis")
+    payload = hypothesis.payload
+    reward = _payload_number(payload, "reward", 0.5)
+    if reward > 1.0:
+        raise DemoError("hypothesis reward must be <= 1")
+    delay_ms = _payload_number(payload, "delay_ms", 5.0, minimum=0.0)
+    generation = _payload_int(payload, "generation", 0)
+    await asyncio.sleep(delay_ms / 1000.0)
+    return Result(
+        hypothesis_id=hypothesis.id,
+        branch=hypothesis.branch,
+        reward=reward,
+        payload={"generation": generation, "delay_ms": delay_ms},
+    )
+
+
+def _run_scheduler(hypotheses: Sequence[Any]) -> Any:
+    """Run the upstream scheduler to its self-terminating stop reason."""
+
+    scheduler = IterationScheduler(
+        hypotheses,
+        run_hypothesis,
+        slots=3,
+        max_experiments=12,
+        max_seconds=10.0,
+    )
+    return asyncio.run(scheduler.run())
+
