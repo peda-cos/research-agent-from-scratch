@@ -651,3 +651,165 @@ def write_reward_chart(
     path.write_bytes(png)
 
 
+def _read_json_object(path: Path) -> dict[str, object]:
+    """Read one JSON object from disk with a typed error on contract break."""
+
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise DemoError(f"cannot read {path}: {exc}") from exc
+    try:
+        value: object = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise DemoError(f"invalid JSON in {path}: {exc.msg}") from exc
+    if not isinstance(value, Mapping):
+        raise DemoError(f"{path} must contain a JSON object")
+    return cast(dict[str, object], dict(value))
+
+
+def report_digest(report: DemoReport) -> dict[str, object]:
+    """Return the stable projection used to prove determinism.
+
+    Wall-clock elapsed time and scheduler event interleaving are runtime
+    metadata. Decisions, branch statistics, critic trace, and paper output
+    are deterministic.
+    """
+
+    scheduler = cast(dict[str, object], report_to_dict(report.scheduler_report))
+    scheduler.pop("elapsed_s", None)
+    scheduler.pop("trace", None)
+
+    branches = cast(list[dict[str, object]], scheduler.get("branches", []))
+    trigger_rows = cast(
+        list[dict[str, object]], scheduler.get("paper_triggers", [])
+    )
+    scheduler["branches"] = sorted(
+        branches, key=lambda row: str(row["branch"])
+    )
+    scheduler["paper_triggers"] = sorted(
+        trigger_rows, key=lambda row: str(row["branch"])
+    )
+
+    event_kinds: dict[str, int] = {}
+    dispatched: list[str] = []
+    for event in report.scheduler_report.events:
+        kind = str(event.kind)
+        event_kinds[kind] = event_kinds.get(kind, 0) + 1
+        if kind == "dispatch" and event.hypothesis_id is not None:
+            dispatched.append(str(event.hypothesis_id))
+
+    digest = dict(scheduler)
+    digest.update(
+        {
+            "best_branch": report.best_branch,
+            "best_reward": round(float(report.best_reward), 6),
+            "critic_result": _critic_payload(report.critic_result),
+            "dispatched": sorted(dispatched),
+            "event_kinds": dict(sorted(event_kinds.items())),
+            "paper_manifest": dict(report.paper_manifest),
+        }
+    )
+    return digest
+
+
+def run_demo(
+    output_dir: str | Path,
+    *,
+    seed: Sequence[Any] | None = None,
+    writer: Any = None,
+) -> DemoReport:
+    """Run all six stages, write the artifacts, and return the report."""
+
+    hypotheses = tuple(seed) if seed is not None else demo_hypotheses()
+    scheduler_report = _run_scheduler(hypotheses)
+    trigger = pick_best_branch(scheduler_report)
+    draft = build_mini_paper(trigger)
+    critic_result = run_critic_loop(draft)
+
+    output = Path(output_dir)
+    output.mkdir(parents=True, exist_ok=True)
+    chart = output / "reward-chart.png"
+    write_reward_chart(chart, scheduler_report.paper_triggers, trigger.branch)
+    caption = _chart_caption(scheduler_report.paper_triggers, trigger.branch)
+    full_paper = mini_to_full_paper(
+        critic_result.draft,
+        branch=trigger.branch,
+        mean_reward=trigger.mean_reward,
+        figure_path=chart,
+        figure_caption=caption,
+    )
+
+    active_writer = PaperWriter(MockProseGenerator()) if writer is None else writer
+    paper_dir = active_writer.write(full_paper, output / "paper")
+    manifest = _read_json_object(Path(paper_dir) / "manifest.json")
+    demo_report = DemoReport(
+        scheduler_report=scheduler_report,
+        best_branch=trigger.branch,
+        best_reward=trigger.mean_reward,
+        critic_result=critic_result,
+        paper_manifest=manifest,
+        stop_reason=scheduler_report.stop_reason,
+    )
+    write_json(output / "demo-report.json", demo_report.to_dict())
+    write_json(output / "demo-digest.json", report_digest(demo_report))
+    return demo_report
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Command-line entry point."""
+
+    parser = argparse.ArgumentParser(
+        description="Run the six-stage deterministic research demo."
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=Path(__file__).resolve().parent.parent / "demo-out",
+        help="output directory (default: module-local demo-out)",
+    )
+    args = parser.parse_args(argv)
+    output = cast(Path, args.output)
+
+    try:
+        report = run_demo(output)
+    except (
+        DemoError,
+        SchedulerError,
+        PaperValidationError,
+        CritiqueError,
+        RevisionError,
+    ) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+    manifest = report.paper_manifest
+    sections = cast(Sequence[object], manifest.get("sections", []))
+    figures = cast(Sequence[object], manifest.get("figures", []))
+    citations = cast(Sequence[object], manifest.get("citations", []))
+    print(f"stop: {report.stop_reason}")
+    print(
+        "experiments: "
+        f"{report.scheduler_report.experiments_run} run / "
+        f"{report.scheduler_report.experiments_started} started"
+    )
+    print(f"triggers: {len(report.scheduler_report.paper_triggers)}")
+    print(f"best: {report.best_branch} ({report.best_reward:.3f})")
+    print(
+        f"critic: {report.critic_result.verdict} "
+        f"after {report.critic_result.rounds} rounds"
+    )
+    print(
+        f"paper: {len(sections)} sections / {len(figures)} figures / "
+        f"{len(citations)} citations"
+    )
+    print(
+        "wrote: paper.tex, references.bib, manifest.json, "
+        "demo-report.json, demo-digest.json, reward-chart.png"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+
+
