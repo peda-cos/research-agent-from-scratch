@@ -265,8 +265,10 @@ benchmark results and say nothing about a real model's research quality.
 
 ## Design decisions
 
-- **Import the lessons, do not copy them.** The capstone's point is that five
-  lessons compose through plain Python. The loader reads each
+- **Import the lessons, do not copy them.** The capstone's point is that the
+  stage primitives compose through plain Python. The demo imports the writer,
+  critic, and scheduler lessons and uses a local seed/runner stub for the
+  earlier stages. The loader reads each
   `../<lesson>/code/main.py` with `importlib.util.spec_from_file_location`,
   gives it a unique module name, and registers it in `sys.modules` before
   execution. Registration is required in Python 3.14 because dataclasses
