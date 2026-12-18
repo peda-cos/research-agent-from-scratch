@@ -542,8 +542,10 @@ class AblationTests(unittest.TestCase):
             ["exp_test_sparsity_0.0", "exp_test_sparsity_0.2"],
         )
         self.assertEqual([spec.config["sparsity"] for spec in specs], [0.0, 0.2])
-        specs[0].config["nested"]["value"] = 2
-        self.assertEqual(base.config["nested"]["value"], 1)
+        nested = cast(dict[str, object], specs[0].config["nested"])
+        nested["value"] = 2
+        base_nested = cast(dict[str, object], base.config["nested"])
+        self.assertEqual(base_nested["value"], 1)
         with self.assertRaises(ValueError):
             ablate(base, " ", [1])
 

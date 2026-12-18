@@ -21,14 +21,23 @@ import tempfile
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Literal, Protocol, TextIO, cast
+from typing import Literal, Protocol, TextIO, TypeAlias, Union, cast
 
 logger = logging.getLogger(__name__)
 
 Terminal = Literal["ok", "timeout", "oom", "crash"]
+JsonValue: TypeAlias = Union[
+    None,
+    bool,
+    int,
+    float,
+    str,
+    list["JsonValue"],
+    dict[str, "JsonValue"],
+]
 
 _DEFAULT_POLL_INTERVAL_S = 0.02
 _DEFAULT_MAX_CAPTURE_CHARS = 65_536
@@ -49,7 +58,7 @@ class ExperimentSpec:
     spec_id: str
     hypothesis_id: int
     script_path: str
-    config: dict[str, Any]
+    config: dict[str, JsonValue]
     seed: int
     wall_timeout_s: float
     memory_cap_mb: int
@@ -103,8 +112,8 @@ class ExperimentResult:
     terminal: Terminal
     wall_time_s: float
     peak_rss_mb: float | None
-    metrics: dict[str, Any]
-    intermediate_metrics: list[dict[str, Any]]
+    metrics: dict[str, JsonValue]
+    intermediate_metrics: list[dict[str, JsonValue]]
     stdout_tail: str
     stderr_tail: str
 
@@ -232,11 +241,11 @@ class _MetricsParser:
         self._max_intermediate = max_intermediate
         self._max_chars = max_intermediate_chars
         # (serialized character length, sequence, object)
-        self._intermediate: deque[tuple[int, int, dict[str, Any]]] = deque()
-        self._after_final: deque[tuple[int, int, dict[str, Any]]] = deque()
+        self._intermediate: deque[tuple[int, int, dict[str, JsonValue]]] = deque()
+        self._after_final: deque[tuple[int, int, dict[str, JsonValue]]] = deque()
         self._total_chars = 0
         self._sequence = 0
-        self._metrics: dict[str, Any] | None = None
+        self._metrics: dict[str, JsonValue] | None = None
         self._metrics_size = 0
         self._metrics_seq = 0
         self._lock = threading.Lock()
@@ -268,9 +277,9 @@ class _MetricsParser:
 
     def _push(
         self,
-        queue: deque[tuple[int, int, dict[str, Any]]],
+        queue: deque[tuple[int, int, dict[str, JsonValue]]],
         size: int,
-        obj: dict[str, Any],
+        obj: dict[str, JsonValue],
     ) -> None:
         queue.append((size, self._next_sequence(), obj))
         self._total_chars += size
@@ -292,7 +301,7 @@ class _MetricsParser:
                 return
             if not isinstance(value, dict) or _contains_nonfinite(value):
                 return
-            obj = cast(dict[str, Any], value)
+            obj = cast(dict[str, JsonValue], value)
             size = len(stripped)
             if all(key in obj for key in self._required):
                 if self._metrics is not None:
@@ -311,7 +320,7 @@ class _MetricsParser:
             else:
                 self._push(self._intermediate, size, obj)
 
-    def freeze(self) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    def freeze(self) -> tuple[dict[str, JsonValue], list[dict[str, JsonValue]]]:
         with self._lock:
             self._frozen = True
             intermediate = [dict(entry[2]) for entry in self._intermediate]
@@ -331,6 +340,8 @@ class ExperimentRunner:
         max_intermediate_metrics: int = _DEFAULT_MAX_INTERMEDIATE_METRICS,
         max_intermediate_chars: int = _DEFAULT_MAX_INTERMEDIATE_CHARS,
         rss_sampler: RssSampler | None = None,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         if not math.isfinite(poll_interval_s) or poll_interval_s <= 0:
             raise ValueError("poll_interval_s must be a positive finite number")
@@ -348,6 +359,8 @@ class ExperimentRunner:
         self._rss_sampler: RssSampler = (
             rss_sampler if rss_sampler is not None else ProcRssSampler()
         )
+        self._clock = clock
+        self._sleep = sleep
 
     def run(self, spec: ExperimentSpec) -> ExperimentResult:
         config = copy.deepcopy(spec.config)
@@ -361,17 +374,10 @@ class ExperimentRunner:
             )
             return self._run_process(spec, config_path)
 
-    def _run_process(self, spec: ExperimentSpec, config_path: Path) -> ExperimentResult:
-        parser = _MetricsParser(
-            spec.metric_keys,
-            self._max_intermediate_metrics,
-            self._max_intermediate_chars,
-        )
-        stdout_capture = _StreamCapture(self._max_capture_chars, parser.feed)
-        stderr_capture = _StreamCapture(self._max_capture_chars)
-
-        start_time = time.monotonic()
-        proc: subprocess.Popen[str] = subprocess.Popen(
+    def _spawn_process(
+        self, spec: ExperimentSpec, config_path: Path
+    ) -> subprocess.Popen[str]:
+        return subprocess.Popen(
             [sys.executable, "--", spec.script_path, str(config_path)],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
@@ -381,6 +387,65 @@ class ExperimentRunner:
             errors="replace",
             start_new_session=(os.name == "posix"),
         )
+
+    def _supervise_process(
+        self,
+        proc: subprocess.Popen[str],
+        spec: ExperimentSpec,
+        start_time: float,
+    ) -> tuple[int, Terminal | None, float | None]:
+        try:
+            memory_enabled = self._rss_sampler.available()
+        except Exception:
+            memory_enabled = False
+        if not memory_enabled:
+            logger.warning(
+                "RSS polling unavailable; soft memory cap disabled; "
+                "wall-clock timeout remains active"
+            )
+
+        peak_rss_mb: float | None = None
+        while True:
+            elapsed = self._clock() - start_time
+            if elapsed >= spec.wall_timeout_s:
+                return self._terminate_process(proc), "timeout", peak_rss_mb
+
+            code = proc.poll()
+            if code is not None:
+                return code, None, peak_rss_mb
+
+            if memory_enabled:
+                try:
+                    rss = self._rss_sampler.read_mb(proc.pid)
+                except Exception:
+                    logger.warning(
+                        "RSS polling failed; soft memory cap disabled for "
+                        "the rest of the run"
+                    )
+                    memory_enabled = False
+                    rss = None
+                if rss is not None:
+                    if peak_rss_mb is None or rss > peak_rss_mb:
+                        peak_rss_mb = rss
+                    if rss > spec.memory_cap_mb:
+                        return self._terminate_process(proc), "oom", peak_rss_mb
+
+            remaining = spec.wall_timeout_s - (self._clock() - start_time)
+            if remaining <= 0:
+                continue
+            self._sleep(min(self._poll_interval_s, remaining))
+
+    def _run_process(self, spec: ExperimentSpec, config_path: Path) -> ExperimentResult:
+        parser = _MetricsParser(
+            spec.metric_keys,
+            self._max_intermediate_metrics,
+            self._max_intermediate_chars,
+        )
+        stdout_capture = _StreamCapture(self._max_capture_chars, parser.feed)
+        stderr_capture = _StreamCapture(self._max_capture_chars)
+
+        start_time = self._clock()
+        proc = self._spawn_process(spec, config_path)
         assert proc.stdout is not None
         assert proc.stderr is not None
         stdout_stream = cast(TextIO, proc.stdout)
@@ -405,62 +470,21 @@ class ExperimentRunner:
         terminal: Terminal | None = None
         peak_rss_mb: float | None = None
         wall_time_s = 0.0
-        metrics: dict[str, Any] = {}
-        intermediate_metrics: list[dict[str, Any]] = []
+        metrics: dict[str, JsonValue] = {}
+        intermediate_metrics: list[dict[str, JsonValue]] = []
 
         try:
             for thread, stream in threaded_streams:
                 thread.start()
                 started.append((thread, stream))
 
-            try:
-                memory_enabled = self._rss_sampler.available()
-            except Exception:
-                memory_enabled = False
-            if not memory_enabled:
-                logger.warning(
-                    "RSS polling unavailable; soft memory cap disabled; "
-                    "wall-clock timeout remains active"
-                )
-
-            while True:
-                elapsed = time.monotonic() - start_time
-                if elapsed >= spec.wall_timeout_s:
-                    terminal = "timeout"
-                    exit_code = self._reap_after_kill(proc)
-                    break
-
-                code = proc.poll()
-                if code is not None:
-                    exit_code = code
-                    break
-
-                if memory_enabled:
-                    try:
-                        rss = self._rss_sampler.read_mb(proc.pid)
-                    except Exception:
-                        logger.warning(
-                            "RSS polling failed; soft memory cap disabled for "
-                            "the rest of the run"
-                        )
-                        memory_enabled = False
-                        rss = None
-                    if rss is not None:
-                        if peak_rss_mb is None or rss > peak_rss_mb:
-                            peak_rss_mb = rss
-                        if rss > spec.memory_cap_mb:
-                            terminal = "oom"
-                            exit_code = self._reap_after_kill(proc)
-                            break
-
-                remaining = spec.wall_timeout_s - (time.monotonic() - start_time)
-                if remaining <= 0:
-                    continue
-                time.sleep(min(self._poll_interval_s, remaining))
+            exit_code, terminal, peak_rss_mb = self._supervise_process(
+                proc, spec, start_time
+            )
         finally:
-            wall_time_s = max(0.0, time.monotonic() - start_time)
+            wall_time_s = max(0.0, self._clock() - start_time)
             if proc.poll() is None:
-                exit_code = self._reap_after_kill(proc)
+                exit_code = self._terminate_process(proc)
             else:
                 self._kill_process_group(proc)
             for thread, _ in started:
@@ -494,8 +518,8 @@ class ExperimentRunner:
                 if not chunk:
                     break
                 capture.feed(chunk)
-        except (OSError, ValueError):
-            pass
+        except (OSError, ValueError) as exc:
+            logger.warning("failed to drain experiment stream: %s", exc)
         finally:
             try:
                 capture.close()
@@ -506,11 +530,11 @@ class ExperimentRunner:
     def _close_pipe(stream: TextIO) -> None:
         try:
             stream.close()
-        except (OSError, ValueError):
-            pass
+        except (OSError, ValueError) as exc:
+            logger.warning("failed to close experiment pipe: %s", exc)
 
     @classmethod
-    def _reap_after_kill(cls, proc: subprocess.Popen[str]) -> int:
+    def _terminate_process(cls, proc: subprocess.Popen[str]) -> int:
         cls._kill_process_group(proc)
         try:
             return proc.wait(timeout=_KILL_GRACE_S)
@@ -518,8 +542,8 @@ class ExperimentRunner:
             pass
         try:
             proc.kill()
-        except OSError:
-            pass
+        except OSError as exc:
+            logger.warning("failed to kill experiment process: %s", exc)
         try:
             return proc.wait(timeout=_KILL_GRACE_S)
         except subprocess.TimeoutExpired as exc:
@@ -532,22 +556,27 @@ class ExperimentRunner:
                 os.killpg(proc.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
-            except OSError:
-                pass
+            except OSError as exc:
+                logger.warning("failed to kill experiment process group: %s", exc)
         try:
             proc.kill()
-        except OSError:
-            pass
+        except OSError as exc:
+            logger.warning("failed to kill experiment process: %s", exc)
 
 
-def ablate(base: ExperimentSpec, knob: str, values: list[Any]) -> list[ExperimentSpec]:
-    """Return one spec per knob value, changing only that config key."""
-
+def _validate_knob(knob: str) -> None:
     if not knob.strip():
         raise ValueError("knob must be non-empty")
     if knob == "__seed":
         raise ValueError("__seed is reserved for ExperimentSpec.seed")
 
+
+def ablate(
+    base: ExperimentSpec, knob: str, values: Iterable[JsonValue]
+) -> list[ExperimentSpec]:
+    """Return one spec per knob value, changing only that config key."""
+
+    _validate_knob(knob)
     materialized = list(values)
     specs: list[ExperimentSpec] = []
     seen_ids: set[str] = set()
@@ -573,7 +602,7 @@ class AblationTable:
     """Results of a single-knob sweep, keyed by the knob value."""
 
     knob: str
-    results: dict[Any, ExperimentResult]
+    results: dict[JsonValue, ExperimentResult]
 
 
 class AblationRunner:
@@ -586,15 +615,11 @@ class AblationRunner:
         self,
         base: ExperimentSpec,
         knob: str,
-        values: list[Any],
+        values: Iterable[JsonValue],
     ) -> AblationTable:
-        if not knob.strip():
-            raise ValueError("knob must be non-empty")
-        if knob == "__seed":
-            raise ValueError("__seed is reserved for ExperimentSpec.seed")
-
+        _validate_knob(knob)
         materialized = list(values)
-        seen: set[Any] = set()
+        seen: set[JsonValue] = set()
         for value in materialized:
             if isinstance(value, float) and not math.isfinite(value):
                 raise ValueError("ablation values must be finite")
@@ -607,13 +632,13 @@ class AblationRunner:
             seen.add(value)
 
         specs = ablate(base, knob, materialized)
-        results: dict[Any, ExperimentResult] = {}
+        results: dict[JsonValue, ExperimentResult] = {}
         for spec, value in zip(specs, materialized):
             results[value] = self._runner.run(spec)
         return AblationTable(knob=knob, results=results)
 
 
-def _format_metric(value: Any) -> str:
+def _format_metric(value: JsonValue | None) -> str:
     if isinstance(value, float):
         return f"{value:.6f}"
     return str(value)

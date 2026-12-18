@@ -19,6 +19,7 @@ from code.main import (
     PairingError,
     RunResult,
     Scale,
+    Terminal,
     main,
     paired_t_test,
     regularized_incomplete_beta,
@@ -32,7 +33,7 @@ def run_values(
     *,
     prefix: str,
     metric: str = "perplexity",
-    terminal: str = "ok",
+    terminal: Terminal = "ok",
     seed_offset: int = 0,
 ) -> list[RunResult]:
     """Build one RunResult per value with seeds 1..n."""

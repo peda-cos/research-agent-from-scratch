@@ -12,6 +12,7 @@ from code.main import (
     ArxivMockClient,
     BM25Index,
     CitationGraph,
+    CorpusRecord,
     DEMO_QUERY,
     Paper,
     RetrievalClient,
@@ -48,10 +49,10 @@ def paper(
 
 
 class _ListClient:
-    def __init__(self, records: Sequence[dict[str, object]]) -> None:
+    def __init__(self, records: Sequence[CorpusRecord]) -> None:
         self._records = list(records)
 
-    def fetch_records(self) -> list[dict[str, object]]:
+    def fetch_records(self) -> list[CorpusRecord]:
         return list(self._records)
 
 
@@ -107,28 +108,34 @@ class CorpusTests(unittest.TestCase):
 
     def test_union_prefers_arxiv_metadata_and_keeps_s2_edges(self) -> None:
         arxiv = _ListClient(
-            [
-                {
-                    "id": "x1",
-                    "title": "Arxiv title",
-                    "abstract": "Arxiv abstract",
-                    "year": 2020,
-                    "authors": ["Arxiv Author"],
-                }
-            ]
+            cast(
+                list[CorpusRecord],
+                [
+                    {
+                        "id": "x1",
+                        "title": "Arxiv title",
+                        "abstract": "Arxiv abstract",
+                        "year": 2020,
+                        "authors": ["Arxiv Author"],
+                    }
+                ],
+            )
         )
         s2 = _ListClient(
-            [
-                {
-                    "id": "x1",
-                    "title": "S2 title",
-                    "abstract": "S2 abstract",
-                    "year": 2021,
-                    "authors": ["S2 Author"],
-                    "references": ["x2"],
-                    "citations": ["x3"],
-                }
-            ]
+            cast(
+                list[CorpusRecord],
+                [
+                    {
+                        "id": "x1",
+                        "title": "S2 title",
+                        "abstract": "S2 abstract",
+                        "year": 2021,
+                        "authors": ["S2 Author"],
+                        "references": ["x2"],
+                        "citations": ["x3"],
+                    }
+                ],
+            )
         )
         loaded = load_corpus(arxiv, s2)
         self.assertEqual(len(loaded), 1)
@@ -231,7 +238,10 @@ def clients_for(papers: Sequence[Paper]) -> tuple[_ListClient, _ListClient]:
                 }
             )
         s2_records.append(s2_record)
-    return _ListClient(arxiv_records), _ListClient(s2_records)
+    return (
+        _ListClient(cast(list[CorpusRecord], arxiv_records)),
+        _ListClient(cast(list[CorpusRecord], s2_records)),
+    )
 
 
 class RetrievalClientTests(unittest.TestCase):
@@ -395,7 +405,10 @@ class HardeningTests(unittest.TestCase):
             {"id": "p1", "title": "Two"},
         ]
         with self.assertRaisesRegex(ValueError, "duplicate record id"):
-            load_corpus(_ListClient(duplicate_records), _ListClient([]))
+            load_corpus(
+                _ListClient(cast(list[CorpusRecord], duplicate_records)),
+                _ListClient([]),
+            )
 
     def test_non_mapping_record_rejected(self) -> None:
         bad_records = cast(Any, [42])
@@ -416,10 +429,16 @@ class HardeningTests(unittest.TestCase):
             }
         ]
         with self.assertRaisesRegex(ValueError, "missing authors"):
-            load_corpus(_ListClient(missing), _ListClient([]))
+            load_corpus(
+                _ListClient(cast(list[CorpusRecord], missing)),
+                _ListClient([]),
+            )
 
         explicit_empty = [dict(missing[0], authors=[])]
-        loaded = load_corpus(_ListClient(explicit_empty), _ListClient([]))
+        loaded = load_corpus(
+            _ListClient(cast(list[CorpusRecord], explicit_empty)),
+            _ListClient([]),
+        )
         self.assertEqual(loaded[0].authors, [])
 
     def test_bool_and_non_numeric_parameters_rejected(self) -> None:

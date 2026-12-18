@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import logging
 import math
 import os
 import tempfile
@@ -18,7 +19,9 @@ from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
-from typing import TypeAlias
+from typing import Literal, TypeAlias, TypedDict, get_args
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_SLOTS = 3
 DEFAULT_EXPLORATION_C = math.sqrt(2.0)
@@ -28,8 +31,11 @@ DEFAULT_PRUNE_AFTER_RUNS = 3
 DEFAULT_MAX_EXPERIMENTS = 24
 DEFAULT_MAX_SECONDS = 5.0
 
-TRACE_KINDS: tuple[str, ...] = ("pick", "dispatch", "result", "prune", "fan-out")
-STOP_REASONS: tuple[str, ...] = ("queue_empty", "max_experiments", "max_seconds")
+TraceKind = Literal["pick", "dispatch", "result", "prune", "fan-out"]
+StopReason = Literal["queue_empty", "max_experiments", "max_seconds"]
+
+TRACE_KINDS: tuple[TraceKind, ...] = get_args(TraceKind)
+STOP_REASONS: tuple[StopReason, ...] = get_args(StopReason)
 
 
 class SchedulerError(ValueError):
@@ -165,7 +171,7 @@ class TraceEvent:
     """One scheduling decision, with the UCB snapshot and slot occupancy."""
 
     seq: int
-    kind: str
+    kind: TraceKind
     branch: str | None
     hypothesis_id: str | None
     occupancy: int
@@ -265,7 +271,7 @@ class ScheduleReport:
     experiments_run: int
     follow_ups_enqueued: int
     hypotheses_remaining: int
-    stop_reason: str
+    stop_reason: StopReason
     elapsed_s: float
 
     def __post_init__(self) -> None:
@@ -313,9 +319,211 @@ class ScheduleReport:
             _require_finite_number(self.elapsed_s, "elapsed_s", minimum=0.0),
         )
 
+    def failed_experiments(self) -> tuple[tuple[str | None, str], ...]:
+        return tuple(
+            (event.hypothesis_id, str(event.detail.get("error", "")))
+            for event in self.events
+            if event.kind == "result" and event.detail.get("failed") is True
+        )
+
 
 ExperimentRunner: TypeAlias = Callable[[Hypothesis], Awaitable[Result]]
 Expander: TypeAlias = Callable[[Result], Sequence[Hypothesis]]
+
+
+class SchedulerConfigDict(TypedDict):
+    slots: int
+    exploration_c: float
+    paper_threshold: float
+    prune_floor: float
+    prune_after_runs: int
+    max_experiments: int
+    max_seconds: float
+
+
+async def _cancel_pending(tasks: list[asyncio.Task[Result]]) -> None:
+    if not tasks:
+        return
+    for task in tasks:
+        task.cancel()
+    results = await asyncio.gather(*tasks, return_exceptions=True)
+    for result in results:
+        if isinstance(result, BaseException) and not isinstance(
+            result, asyncio.CancelledError
+        ):
+            logger.warning("scheduler task failed during cleanup: %r", result)
+
+
+@dataclass(slots=True)
+class _RunState:
+    scheduler: IterationScheduler
+    tasks: dict[asyncio.Task[Result], tuple[Hypothesis, int]]
+    in_flight: dict[str, int]
+    events: list[TraceEvent]
+    paper_triggers: list[PaperTrigger]
+    started: int = 0
+    completed: int = 0
+    dispatch_sequence: int = 0
+    event_sequence: int = 0
+    follow_ups: int = 0
+    stop_reason: StopReason | None = None
+
+    def emit(
+        self,
+        kind: TraceKind,
+        branch: str | None,
+        hypothesis_id: str | None,
+        detail: Mapping[str, object],
+    ) -> None:
+        self.event_sequence += 1
+        self.events.append(
+            TraceEvent(
+                seq=self.event_sequence,
+                kind=kind,
+                branch=branch,
+                hypothesis_id=hypothesis_id,
+                occupancy=len(self.tasks),
+                scores=self.scheduler._current_scores(),
+                detail=detail,
+            )
+        )
+
+    def dispatch(self, branch: str, hypothesis: Hypothesis, score: float) -> None:
+        scheduler = self.scheduler
+        self.emit(
+            "pick",
+            branch,
+            hypothesis.id,
+            {"ucb": score, "queue_depth": len(scheduler._queues[branch])},
+        )
+        task = asyncio.create_task(scheduler._run_hypothesis(hypothesis))
+        self.tasks[task] = (hypothesis, self.dispatch_sequence)
+        self.dispatch_sequence += 1
+        self.started += 1
+        self.in_flight[branch] += 1
+        self.emit(
+            "dispatch",
+            branch,
+            hypothesis.id,
+            {"experiments_started": self.started},
+        )
+
+    def record_result(
+        self,
+        hypothesis: Hypothesis,
+        result: Result,
+        failed: bool,
+    ) -> None:
+        scheduler = self.scheduler
+        self.completed += 1
+        stats = scheduler._stats[result.branch].with_reward(result.reward)
+        scheduler._stats[result.branch] = stats
+        detail: dict[str, object] = {
+            "reward": result.reward,
+            "runs": stats.runs,
+            "mean_reward": stats.mean_reward,
+            "failed": failed,
+        }
+        if failed:
+            detail["error"] = result.payload.get("error", "")
+        self.emit("result", result.branch, result.hypothesis_id, detail)
+
+        pruned_now = False
+        if (
+            stats.runs >= scheduler._prune_after_runs
+            and stats.mean_reward < scheduler._prune_floor
+            and result.branch not in scheduler._pruned
+        ):
+            scheduler._pruned.add(result.branch)
+            dropped = len(scheduler._queues[result.branch])
+            scheduler._queues[result.branch].clear()
+            self.emit(
+                "prune",
+                result.branch,
+                result.hypothesis_id,
+                {
+                    "mean_reward": stats.mean_reward,
+                    "runs": stats.runs,
+                    "dropped_hypotheses": dropped,
+                },
+            )
+            pruned_now = True
+
+        paper_now = False
+        if (
+            not pruned_now
+            and result.branch not in scheduler._pruned
+            and stats.mean_reward >= scheduler._paper_threshold
+            and result.branch not in scheduler._triggered_branches
+        ):
+            scheduler._triggered_branches.add(result.branch)
+            self.paper_triggers.append(
+                PaperTrigger(
+                    branch=result.branch,
+                    mean_reward=stats.mean_reward,
+                    runs=stats.runs,
+                    hypothesis_id=result.hypothesis_id,
+                )
+            )
+            paper_now = True
+
+        follow_count = 0
+        expander = scheduler._expander
+        if (
+            not pruned_now
+            and result.branch not in scheduler._pruned
+            and expander is not None
+            and result.reward > scheduler._paper_threshold
+        ):
+            produced = expander(result)
+            follow_ups_batch = scheduler._validated_follow_ups(result, produced)
+            for follow_up in follow_ups_batch:
+                scheduler._queues[result.branch].append(follow_up)
+                scheduler._seen_ids.add(follow_up.id)
+            follow_count = len(follow_ups_batch)
+            self.follow_ups += follow_count
+
+        if paper_now or follow_count:
+            self.emit(
+                "fan-out",
+                result.branch,
+                result.hypothesis_id,
+                {
+                    "paper_trigger": paper_now,
+                    "follow_ups": follow_count,
+                },
+            )
+
+    def finish(self, elapsed_s: float) -> ScheduleReport:
+        scheduler = self.scheduler
+        stop_reason: StopReason = (
+            "queue_empty" if self.stop_reason is None else self.stop_reason
+        )
+        scores = scheduler._current_scores()
+        branches: dict[str, BranchReport] = {}
+        for branch_name in scheduler._branch_order:
+            stats = scheduler._stats[branch_name]
+            branches[branch_name] = BranchReport(
+                branch=branch_name,
+                runs=stats.runs,
+                reward_sum=stats.reward_sum,
+                mean_reward=stats.mean_reward,
+                ucb=scores[branch_name],
+                pruned=branch_name in scheduler._pruned,
+            )
+        return ScheduleReport(
+            events=tuple(self.events),
+            paper_triggers=tuple(self.paper_triggers),
+            branches=branches,
+            experiments_started=self.started,
+            experiments_run=self.completed,
+            follow_ups_enqueued=self.follow_ups,
+            hypotheses_remaining=sum(
+                len(queue) for queue in scheduler._queues.values()
+            ),
+            stop_reason=stop_reason,
+            elapsed_s=elapsed_s,
+        )
 
 
 class IterationScheduler:
@@ -377,6 +585,56 @@ class IterationScheduler:
                 self._branch_order.append(hypothesis.branch)
                 self._stats[hypothesis.branch] = BranchStats(hypothesis.branch)
             self._queues[hypothesis.branch].append(hypothesis)
+        self._initial_hypotheses = sum(
+            len(queue) for queue in self._queues.values()
+        )
+
+    @property
+    def initial_hypotheses(self) -> int:
+        return self._initial_hypotheses
+
+    def config_snapshot(self) -> SchedulerConfigDict:
+        return SchedulerConfigDict(
+            slots=self._slots,
+            exploration_c=self._exploration_c,
+            paper_threshold=self._paper_threshold,
+            prune_floor=self._prune_floor,
+            prune_after_runs=self._prune_after_runs,
+            max_experiments=self._max_experiments,
+            max_seconds=self._max_seconds,
+        )
+
+    def _current_scores(self) -> dict[str, float]:
+        total_runs = sum(stats.runs for stats in self._stats.values())
+        return {
+            branch: ucb_score(
+                self._stats[branch],
+                total_runs=total_runs,
+                exploration_c=self._exploration_c,
+            )
+            for branch in self._branch_order
+        }
+
+    def _resolve_task_result(
+        self,
+        task: asyncio.Task[Result],
+        hypothesis: Hypothesis,
+    ) -> tuple[Result, bool]:
+        failed = False
+        try:
+            result = task.result()
+        except Exception as exc:
+            failed = True
+            result = Result(
+                hypothesis_id=hypothesis.id,
+                branch=hypothesis.branch,
+                reward=0.0,
+                payload={
+                    "failed": True,
+                    "error": f"{type(exc).__name__}: {exc}",
+                },
+            )
+        return self._validate_result(result, hypothesis), failed
 
     async def run(self) -> ScheduleReport:
         """Drive the queue until a budget or the queue is exhausted."""
@@ -388,96 +646,48 @@ class IterationScheduler:
         loop = asyncio.get_running_loop()
         started_at = loop.time()
         deadline = started_at + self._max_seconds
-        tasks: dict[asyncio.Task[Result], tuple[Hypothesis, int]] = {}
-        in_flight: dict[str, int] = {branch: 0 for branch in self._branch_order}
-        events: list[TraceEvent] = []
-        paper_triggers: list[PaperTrigger] = []
-        started = 0
-        completed = 0
-        dispatch_sequence = 0
-        event_sequence = 0
-        follow_ups = 0
-        stop_reason: str | None = None
-
-        def emit(
-            kind: str,
-            branch: str | None,
-            hypothesis_id: str | None,
-            detail: Mapping[str, object],
-        ) -> None:
-            nonlocal event_sequence
-            event_sequence += 1
-            total_runs = sum(stats.runs for stats in self._stats.values())
-            scores: dict[str, float] = {}
-            for branch_name in self._branch_order:
-                scores[branch_name] = ucb_score(
-                    self._stats[branch_name],
-                    total_runs=total_runs,
-                    exploration_c=self._exploration_c,
-                )
-            events.append(
-                TraceEvent(
-                    seq=event_sequence,
-                    kind=kind,
-                    branch=branch,
-                    hypothesis_id=hypothesis_id,
-                    occupancy=len(tasks),
-                    scores=scores,
-                    detail=detail,
-                )
-            )
+        state = _RunState(
+            scheduler=self,
+            tasks={},
+            in_flight={branch: 0 for branch in self._branch_order},
+            events=[],
+            paper_triggers=[],
+        )
 
         try:
             while True:
-                while len(tasks) < self._slots:
-                    if started >= self._max_experiments:
-                        if stop_reason is None:
-                            stop_reason = "max_experiments"
+                while len(state.tasks) < self._slots:
+                    if state.started >= self._max_experiments:
+                        if state.stop_reason is None:
+                            state.stop_reason = "max_experiments"
                         break
                     if loop.time() >= deadline:
-                        if stop_reason is None:
-                            stop_reason = "max_seconds"
+                        if state.stop_reason is None:
+                            state.stop_reason = "max_seconds"
                         break
-                    choice = self._pick(in_flight)
+                    choice = self._pick(state.in_flight)
                     if choice is None:
                         break
-                    branch, hypothesis, score = choice
-                    emit(
-                        "pick",
-                        branch,
-                        hypothesis.id,
-                        {"ucb": score, "queue_depth": len(self._queues[branch])},
-                    )
-                    task = asyncio.create_task(self._run_hypothesis(hypothesis))
-                    tasks[task] = (hypothesis, dispatch_sequence)
-                    dispatch_sequence += 1
-                    started += 1
-                    in_flight[branch] += 1
-                    emit(
-                        "dispatch",
-                        branch,
-                        hypothesis.id,
-                        {"experiments_started": started},
-                    )
+                    state.dispatch(*choice)
 
-                if not tasks:
-                    if stop_reason is None:
-                        stop_reason = "queue_empty"
+                if not state.tasks:
+                    if state.stop_reason is None:
+                        state.stop_reason = "queue_empty"
                     break
 
-                if stop_reason is None:
+                if state.stop_reason is None:
                     remaining = max(0.0, deadline - loop.time())
                     done, _ = await asyncio.wait(
-                        set(tasks),
+                        set(state.tasks),
                         timeout=remaining,
                         return_when=asyncio.FIRST_COMPLETED,
                     )
                     if not done:
-                        stop_reason = "max_seconds"
+                        state.stop_reason = "max_seconds"
                         continue
                 else:
                     done, _ = await asyncio.wait(
-                        set(tasks), return_when=asyncio.FIRST_COMPLETED
+                        set(state.tasks), return_when=asyncio.FIRST_COMPLETED
                     )
                     if not done:
                         continue
@@ -485,164 +695,31 @@ class IterationScheduler:
                 ordered = sorted(
                     (
                         (task, info)
-                        for task, info in tasks.items()
+                        for task, info in state.tasks.items()
                         if task in done
                     ),
                     key=lambda item: item[1][1],
                 )
                 for task, (hypothesis, _) in ordered:
-                    del tasks[task]
-                    in_flight[hypothesis.branch] -= 1
-                    failed = False
-                    try:
-                        result = task.result()
-                    except Exception as exc:
-                        failed = True
-                        result = Result(
-                            hypothesis_id=hypothesis.id,
-                            branch=hypothesis.branch,
-                            reward=0.0,
-                            payload={
-                                "failed": True,
-                                "error": f"{type(exc).__name__}: {exc}",
-                            },
-                        )
-                    result = self._validate_result(result, hypothesis)
-                    completed += 1
-                    stats = self._stats[result.branch].with_reward(result.reward)
-                    self._stats[result.branch] = stats
-                    detail: dict[str, object] = {
-                        "reward": result.reward,
-                        "runs": stats.runs,
-                        "mean_reward": stats.mean_reward,
-                        "failed": failed,
-                    }
-                    if failed:
-                        detail["error"] = result.payload.get("error", "")
-                    emit("result", result.branch, result.hypothesis_id, detail)
-
-                    pruned_now = False
-                    if (
-                        stats.runs >= self._prune_after_runs
-                        and stats.mean_reward < self._prune_floor
-                        and result.branch not in self._pruned
-                    ):
-                        self._pruned.add(result.branch)
-                        dropped = len(self._queues[result.branch])
-                        self._queues[result.branch].clear()
-                        emit(
-                            "prune",
-                            result.branch,
-                            result.hypothesis_id,
-                            {
-                                "mean_reward": stats.mean_reward,
-                                "runs": stats.runs,
-                                "dropped_hypotheses": dropped,
-                            },
-                        )
-                        pruned_now = True
-
-                    paper_now = False
-                    if (
-                        not pruned_now
-                        and result.branch not in self._pruned
-                        and stats.mean_reward >= self._paper_threshold
-                        and result.branch not in self._triggered_branches
-                    ):
-                        self._triggered_branches.add(result.branch)
-                        paper_triggers.append(
-                            PaperTrigger(
-                                branch=result.branch,
-                                mean_reward=stats.mean_reward,
-                                runs=stats.runs,
-                                hypothesis_id=result.hypothesis_id,
-                            )
-                        )
-                        paper_now = True
-
-                    follow_count = 0
-                    if (
-                        not pruned_now
-                        and result.branch not in self._pruned
-                        and self._expander is not None
-                        and result.reward > self._paper_threshold
-                    ):
-                        produced = self._expander(result)
-                        follow_ups_batch = self._validated_follow_ups(result, produced)
-                        for follow_up in follow_ups_batch:
-                            self._queues[result.branch].append(follow_up)
-                            self._seen_ids.add(follow_up.id)
-                        follow_count = len(follow_ups_batch)
-                        follow_ups += follow_count
-
-                    if paper_now or follow_count:
-                        emit(
-                            "fan-out",
-                            result.branch,
-                            result.hypothesis_id,
-                            {
-                                "paper_trigger": paper_now,
-                                "follow_ups": follow_count,
-                            },
-                        )
+                    del state.tasks[task]
+                    state.in_flight[hypothesis.branch] -= 1
+                    result, failed = self._resolve_task_result(task, hypothesis)
+                    state.record_result(hypothesis, result, failed)
         finally:
-            pending = list(tasks)
-            if pending:
-                for task in pending:
-                    task.cancel()
-                await asyncio.gather(*pending, return_exceptions=True)
+            await _cancel_pending(list(state.tasks))
 
-        if stop_reason is None:
-            stop_reason = "queue_empty"
         elapsed_s = loop.time() - started_at
-        total_runs = sum(stats.runs for stats in self._stats.values())
-        branches: dict[str, BranchReport] = {}
-        for branch_name in self._branch_order:
-            stats = self._stats[branch_name]
-            branches[branch_name] = BranchReport(
-                branch=branch_name,
-                runs=stats.runs,
-                reward_sum=stats.reward_sum,
-                mean_reward=stats.mean_reward,
-                ucb=ucb_score(
-                    stats,
-                    total_runs=total_runs,
-                    exploration_c=self._exploration_c,
-                ),
-                pruned=branch_name in self._pruned,
-            )
-
-        return ScheduleReport(
-            events=tuple(events),
-            paper_triggers=tuple(paper_triggers),
-            branches=branches,
-            experiments_started=started,
-            experiments_run=completed,
-            follow_ups_enqueued=follow_ups,
-            hypotheses_remaining=sum(len(queue) for queue in self._queues.values()),
-            stop_reason=stop_reason,
-            elapsed_s=elapsed_s,
-        )
+        return state.finish(elapsed_s)
 
     def _pick(
         self, in_flight: Mapping[str, int]
     ) -> tuple[str, Hypothesis, float] | None:
-        total_runs = sum(stats.runs for stats in self._stats.values())
-        candidates: list[tuple[str, float]] = []
-        for branch in self._branch_order:
-            queue = self._queues.get(branch)
-            if not queue or branch in self._pruned:
-                continue
-            candidates.append(
-                (
-                    branch,
-                    ucb_score(
-                        self._stats[branch],
-                        total_runs=total_runs,
-                        exploration_c=self._exploration_c,
-                    ),
-                )
-            )
+        scores = self._current_scores()
+        candidates = [
+            (branch, scores[branch])
+            for branch in self._branch_order
+            if self._queues.get(branch) and branch not in self._pruned
+        ]
         if not candidates:
             return None
 
@@ -860,8 +937,8 @@ def write_json(path: Path, payload: Mapping[str, object]) -> None:
     except BaseException:
         try:
             temp_path.unlink()
-        except OSError:
-            pass
+        except OSError as exc:
+            logger.warning("failed to remove temporary file %s: %s", temp_path, exc)
         raise
 
 
@@ -949,15 +1026,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     report = asyncio.run(scheduler.run())
 
     config: dict[str, object] = {
-        "slots": slots,
-        "exploration_c": DEFAULT_EXPLORATION_C,
-        "paper_threshold": DEFAULT_PAPER_THRESHOLD,
-        "prune_floor": DEFAULT_PRUNE_FLOOR,
-        "prune_after_runs": DEFAULT_PRUNE_AFTER_RUNS,
-        "max_experiments": max_experiments,
-        "max_seconds": max_seconds,
+        **scheduler.config_snapshot(),
         "delay_ms": delay_ms,
-        "initial_hypotheses": 8,
+        "initial_hypotheses": scheduler.initial_hypotheses,
     }
     write_json(
         output / "trace.json",

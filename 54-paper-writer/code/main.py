@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import re
 import shutil
@@ -22,7 +23,9 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Protocol, cast
+from typing import Any, Protocol, TypedDict, cast
+
+logger = logging.getLogger(__name__)
 
 try:
     import fcntl as _fcntl
@@ -164,101 +167,133 @@ def _escape_bibtex(text: str) -> str:
     return "".join(_BIBTEX_ESCAPES.get(character, character) for character in text)
 
 
-def validate_paper(paper: Paper) -> None:
-    """Check every structural contract before any file is written."""
+def _validate_identifier(identifier: str, seen: set[str], kind: str) -> None:
+    if identifier in seen:
+        raise PaperValidationError(f"duplicate {kind} id: '{identifier}'")
+    seen.add(identifier)
+    if not _ID_RE.fullmatch(identifier):
+        raise PaperValidationError(f"invalid {kind} id: '{identifier}'")
 
+
+def _require_supported_figure_suffix(suffix: str, message: str) -> None:
+    if suffix.lower() not in _SUPPORTED_FIGURE_SUFFIXES:
+        raise PaperValidationError(message)
+
+
+def _validate_front_matter(paper: Paper) -> None:
     if not paper.title.strip():
         raise PaperValidationError("title must be non-empty")
     if not paper.abstract.strip():
         raise PaperValidationError("abstract must be non-empty")
 
+
+def _validate_sections(paper: Paper) -> set[str]:
     seen_sections: set[str] = set()
     for section in paper.sections:
-        if section.id in seen_sections:
-            raise PaperValidationError(f"duplicate section id: '{section.id}'")
-        seen_sections.add(section.id)
-        if not _ID_RE.fullmatch(section.id):
-            raise PaperValidationError(f"invalid section id: '{section.id}'")
+        _validate_identifier(section.id, seen_sections, "section")
         if not section.title.strip():
             raise PaperValidationError(
                 f"section '{section.id}' title must be non-empty"
             )
+    return seen_sections
 
+
+def _validate_figures(paper: Paper) -> set[str]:
     seen_figures: set[str] = set()
     for figure in paper.figures:
-        if figure.id in seen_figures:
-            raise PaperValidationError(f"duplicate figure id: '{figure.id}'")
-        seen_figures.add(figure.id)
-        if not _ID_RE.fullmatch(figure.id):
-            raise PaperValidationError(f"invalid figure id: '{figure.id}'")
+        _validate_identifier(figure.id, seen_figures, "figure")
         if not figure.caption.strip():
             raise PaperValidationError(
                 f"figure '{figure.id}' caption must be non-empty"
             )
         suffix = figure.path.suffix
-        if suffix.lower() not in _SUPPORTED_FIGURE_SUFFIXES:
+        _require_supported_figure_suffix(
+            suffix,
+            f"figure '{figure.id}' path has unsupported suffix: '{suffix}'",
+        )
+    return seen_figures
+
+
+def _validate_bibliography_entry(entry: BibEntry, seen_keys: set[str]) -> None:
+    if not isinstance(entry.key, str):
+        raise PaperValidationError("bibliography key must be a string")
+    normalized_key = entry.key.casefold()
+    if normalized_key in seen_keys:
+        raise PaperValidationError(
+            f"duplicate bibliography key: '{entry.key}'"
+        )
+    seen_keys.add(normalized_key)
+    if not _BIB_KEY_RE.fullmatch(entry.key):
+        raise PaperValidationError(
+            f"invalid bibliography key: '{entry.key}'"
+        )
+    if not isinstance(entry.entry_type, str) or not _ENTRY_TYPE_RE.fullmatch(
+        entry.entry_type
+    ):
+        raise PaperValidationError(
+            f"invalid bibliography entry type: '{entry.entry_type}'"
+        )
+    if entry.entry_type.casefold() in {"comment", "preamble", "string"}:
+        raise PaperValidationError(
+            f"reserved bibliography entry type: '{entry.entry_type}'"
+        )
+    seen_fields: set[str] = set()
+    for name, value in entry.fields.items():
+        if not isinstance(name, str):
             raise PaperValidationError(
-                f"figure '{figure.id}' path has unsupported suffix: '{suffix}'"
+                f"bibliography field name on '{entry.key}' must be a string"
+            )
+        normalized_field = name.casefold()
+        if normalized_field in seen_fields:
+            raise PaperValidationError(
+                f"duplicate bibliography field '{name}' on '{entry.key}'"
+            )
+        seen_fields.add(normalized_field)
+        if not _FIELD_NAME_RE.fullmatch(name):
+            raise PaperValidationError(
+                f"invalid bibliography field name: '{name}' on '{entry.key}'"
+            )
+        if not isinstance(value, str):
+            raise PaperValidationError(
+                f"bibliography field '{name}' on '{entry.key}' must be a string"
             )
 
+
+def _validate_bibliography(paper: Paper) -> set[str]:
     seen_keys: set[str] = set()
     for entry in paper.bibliography:
-        if not isinstance(entry.key, str):
-            raise PaperValidationError("bibliography key must be a string")
-        normalized_key = entry.key.casefold()
-        if normalized_key in seen_keys:
-            raise PaperValidationError(
-                f"duplicate bibliography key: '{entry.key}'"
-            )
-        seen_keys.add(normalized_key)
-        if not _BIB_KEY_RE.fullmatch(entry.key):
-            raise PaperValidationError(
-                f"invalid bibliography key: '{entry.key}'"
-            )
-        if not isinstance(entry.entry_type, str) or not _ENTRY_TYPE_RE.fullmatch(
-            entry.entry_type
-        ):
-            raise PaperValidationError(
-                f"invalid bibliography entry type: '{entry.entry_type}'"
-            )
-        if entry.entry_type.casefold() in {"comment", "preamble", "string"}:
-            raise PaperValidationError(
-                f"reserved bibliography entry type: '{entry.entry_type}'"
-            )
-        seen_fields: set[str] = set()
-        for name, value in entry.fields.items():
-            if not isinstance(name, str):
-                raise PaperValidationError(
-                    f"bibliography field name on '{entry.key}' must be a string"
-                )
-            normalized_field = name.casefold()
-            if normalized_field in seen_fields:
-                raise PaperValidationError(
-                    f"duplicate bibliography field '{name}' on '{entry.key}'"
-                )
-            seen_fields.add(normalized_field)
-            if not _FIELD_NAME_RE.fullmatch(name):
-                raise PaperValidationError(
-                    f"invalid bibliography field name: '{name}' on '{entry.key}'"
-                )
-            if not isinstance(value, str):
-                raise PaperValidationError(
-                    f"bibliography field '{name}' on '{entry.key}' must be a string"
-                )
+        _validate_bibliography_entry(entry, seen_keys)
+    return seen_keys
 
+
+def _validate_section_references(
+    paper: Paper,
+    figure_ids: set[str],
+    cited_keys: set[str],
+) -> None:
     for section in paper.sections:
         for key in section.cites:
-            if key.casefold() not in seen_keys:
+            if key.casefold() not in cited_keys:
                 raise PaperValidationError(
                     f"section '{section.id}' cites undeclared key '{key}'"
                 )
         for figure_id in section.figures:
-            if figure_id not in seen_figures:
+            if figure_id not in figure_ids:
                 raise PaperValidationError(
                     f"section '{section.id}' references undeclared figure "
                     f"'{figure_id}'"
                 )
         _render_body(section.body, section)
+
+
+def validate_paper(paper: Paper) -> None:
+    """Check every structural contract before any file is written."""
+
+    _validate_front_matter(paper)
+    _validate_sections(paper)
+    figure_ids = _validate_figures(paper)
+    cited_keys = _validate_bibliography(paper)
+    _validate_section_references(paper, figure_ids, cited_keys)
 
 
 def _render_body(body: str, section: Section) -> str:
@@ -324,10 +359,107 @@ def _slug(text: str, fallback: str) -> str:
     return slug or fallback
 
 
-def _as_object(value: object, context: str) -> Mapping[str, object]:
+def _require_json_object(value: object, context: str) -> Mapping[str, object]:
     if not isinstance(value, Mapping):
         raise PaperValidationError(f"{context} must be a JSON object")
     return cast(Mapping[str, object], value)
+
+
+def _read_manifest_object(manifest_path: Path) -> Mapping[str, object]:
+    try:
+        text = manifest_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise PaperValidationError(
+            f"cannot read experiment manifest '{manifest_path}': {exc}"
+        ) from exc
+    try:
+        raw: object = json.loads(text)
+    except (ValueError, RecursionError) as exc:
+        raise PaperValidationError(
+            f"invalid JSON in experiment manifest '{manifest_path}': {exc}"
+        ) from exc
+    return _require_json_object(raw, f"experiment manifest '{manifest_path}'")
+
+
+def _figures_from_manifest(
+    manifest_path: Path,
+    root: Mapping[str, object],
+    counter: int,
+) -> tuple[list[Figure], int]:
+    figures: list[Figure] = []
+    name = root.get("name")
+    if not isinstance(name, str) or not name.strip():
+        raise PaperValidationError(
+            f"experiment manifest '{manifest_path}' must contain a "
+            "non-empty 'name' string"
+        )
+    artifacts = root.get("artifacts")
+    if not isinstance(artifacts, list):
+        raise PaperValidationError(
+            f"experiment manifest '{manifest_path}' must contain an "
+            "'artifacts' list"
+        )
+
+    for index, item in enumerate(artifacts, start=1):
+        artifact = _require_json_object(
+            item,
+            f"experiment manifest '{manifest_path}' artifact {index}",
+        )
+        artifact_path = artifact.get("path")
+        if not isinstance(artifact_path, str) or not artifact_path.strip():
+            raise PaperValidationError(
+                f"experiment manifest '{manifest_path}' artifact {index} "
+                "must contain a non-empty 'path' string"
+            )
+        caption = artifact.get("caption")
+        if not isinstance(caption, str) or not caption.strip():
+            raise PaperValidationError(
+                f"experiment manifest '{manifest_path}' artifact {index} "
+                "must contain a non-empty 'caption' string"
+            )
+
+        source = Path(artifact_path)
+        if not source.is_absolute():
+            source = manifest_path.parent / source
+        try:
+            source = source.resolve(strict=True)
+        except FileNotFoundError as exc:
+            raise PaperValidationError(
+                f"experiment manifest '{manifest_path}' artifact {index} "
+                f"file not found: {source}"
+            ) from exc
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise PaperValidationError(
+                f"experiment manifest '{manifest_path}' artifact {index} "
+                f"invalid path: {source}"
+            ) from exc
+        try:
+            is_file = source.is_file()
+        except (OSError, ValueError) as exc:
+            raise PaperValidationError(
+                f"experiment manifest '{manifest_path}' artifact {index} "
+                f"invalid path: {source}"
+            ) from exc
+        if not is_file:
+            raise PaperValidationError(
+                f"experiment manifest '{manifest_path}' artifact {index} "
+                f"file not found: {source}"
+            )
+        _require_supported_figure_suffix(
+            source.suffix,
+            f"experiment manifest '{manifest_path}' artifact {index} "
+            f"has unsupported figure suffix: '{source.suffix}'",
+        )
+
+        counter += 1
+        figures.append(
+            Figure(
+                id=f"{_slug(name, 'experiment')}-{counter}",
+                path=source,
+                caption=caption.strip(),
+            )
+        )
+    return figures, counter
 
 
 def read_experiment_manifest(
@@ -349,94 +481,11 @@ def read_experiment_manifest(
     figures: list[Figure] = []
     counter = 0
     for manifest_path in manifest_paths:
-        try:
-            text = manifest_path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError) as exc:
-            raise PaperValidationError(
-                f"cannot read experiment manifest '{manifest_path}': {exc}"
-            ) from exc
-        try:
-            raw: object = json.loads(text)
-        except (ValueError, RecursionError) as exc:
-            raise PaperValidationError(
-                f"invalid JSON in experiment manifest '{manifest_path}': {exc}"
-            ) from exc
-
-        root = _as_object(raw, f"experiment manifest '{manifest_path}'")
-        name = root.get("name")
-        if not isinstance(name, str) or not name.strip():
-            raise PaperValidationError(
-                f"experiment manifest '{manifest_path}' must contain a "
-                "non-empty 'name' string"
-            )
-        artifacts = root.get("artifacts")
-        if not isinstance(artifacts, list):
-            raise PaperValidationError(
-                f"experiment manifest '{manifest_path}' must contain an "
-                "'artifacts' list"
-            )
-
-        for index, item in enumerate(artifacts, start=1):
-            artifact = _as_object(
-                item,
-                f"experiment manifest '{manifest_path}' artifact {index}",
-            )
-            artifact_path = artifact.get("path")
-            if not isinstance(artifact_path, str) or not artifact_path.strip():
-                raise PaperValidationError(
-                    f"experiment manifest '{manifest_path}' artifact {index} "
-                    "must contain a non-empty 'path' string"
-                )
-            caption = artifact.get("caption")
-            if not isinstance(caption, str) or not caption.strip():
-                raise PaperValidationError(
-                    f"experiment manifest '{manifest_path}' artifact {index} "
-                    "must contain a non-empty 'caption' string"
-                )
-
-            source = Path(artifact_path)
-            if not source.is_absolute():
-                source = manifest_path.parent / source
-            try:
-                source = source.resolve(strict=True)
-            except FileNotFoundError as exc:
-                raise PaperValidationError(
-                    f"experiment manifest '{manifest_path}' artifact {index} "
-                    f"file not found: {source}"
-                ) from exc
-            except (OSError, RuntimeError, ValueError) as exc:
-                raise PaperValidationError(
-                    f"experiment manifest '{manifest_path}' artifact {index} "
-                    f"invalid path: {source}"
-                ) from exc
-            try:
-                is_file = source.is_file()
-            except (OSError, ValueError) as exc:
-                raise PaperValidationError(
-                    f"experiment manifest '{manifest_path}' artifact {index} "
-                    f"invalid path: {source}"
-                ) from exc
-            if not is_file:
-                raise PaperValidationError(
-                    f"experiment manifest '{manifest_path}' artifact {index} "
-                    f"file not found: {source}"
-                )
-            suffix = source.suffix.lower()
-            if suffix not in _SUPPORTED_FIGURE_SUFFIXES:
-                raise PaperValidationError(
-                    f"experiment manifest '{manifest_path}' artifact {index} "
-                    f"has unsupported figure suffix: '{source.suffix}'"
-                )
-
-            counter += 1
-            figures.append(
-                Figure(
-                    id=f"{_slug(name, 'experiment')}-{counter}",
-                    path=source,
-                    caption=caption.strip(),
-                )
-            )
-
+        root = _read_manifest_object(manifest_path)
+        manifest_figures, counter = _figures_from_manifest(
+            manifest_path, root, counter
+        )
+        figures.extend(manifest_figures)
     return figures
 
 
@@ -545,11 +594,37 @@ def _check_output_dir(output: Path) -> None:
                 )
 
 
-def _build_manifest(paper: Paper) -> dict[str, object]:
-    citations = sorted(
-        {key for section in paper.sections for key in section.cites}
-    )
-    figures: list[dict[str, object]] = []
+class ManifestFigure(TypedDict):
+    caption: str
+    id: str
+    label: str
+    path: str
+    referenced_by: list[str]
+
+
+class ManifestSection(TypedDict):
+    citations: list[str]
+    figures: list[str]
+    id: str
+    title: str
+
+
+class PaperManifest(TypedDict):
+    artifacts: list[str]
+    authors: list[str]
+    citations: list[str]
+    figures: list[ManifestFigure]
+    sections: list[ManifestSection]
+    title: str
+
+
+def _cited_keys(paper: Paper) -> set[str]:
+    return {key for section in paper.sections for key in section.cites}
+
+
+def _build_manifest(paper: Paper) -> PaperManifest:
+    citations = sorted(_cited_keys(paper))
+    figures: list[ManifestFigure] = []
     for figure in paper.figures:
         referenced_by = [
             section.id
@@ -557,31 +632,31 @@ def _build_manifest(paper: Paper) -> dict[str, object]:
             if figure.id in section.figures
         ]
         figures.append(
-            {
-                "caption": figure.caption,
-                "id": figure.id,
-                "label": figure.label,
-                "path": figure.path.as_posix(),
-                "referenced_by": referenced_by,
-            }
+            ManifestFigure(
+                caption=figure.caption,
+                id=figure.id,
+                label=figure.label,
+                path=figure.path.as_posix(),
+                referenced_by=referenced_by,
+            )
         )
-    sections: list[dict[str, object]] = [
-        {
-            "citations": list(section.cites),
-            "figures": list(section.figures),
-            "id": section.id,
-            "title": section.title,
-        }
+    sections: list[ManifestSection] = [
+        ManifestSection(
+            citations=list(section.cites),
+            figures=list(section.figures),
+            id=section.id,
+            title=section.title,
+        )
         for section in paper.sections
     ]
-    return {
-        "artifacts": ["paper.tex", "references.bib", "manifest.json"],
-        "authors": list(paper.authors),
-        "citations": citations,
-        "figures": figures,
-        "sections": sections,
-        "title": paper.title,
-    }
+    return PaperManifest(
+        artifacts=["paper.tex", "references.bib", "manifest.json"],
+        authors=list(paper.authors),
+        citations=citations,
+        figures=figures,
+        sections=sections,
+        title=paper.title,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -601,27 +676,29 @@ class PaperWriter:
     def write(self, paper: Paper, output_dir: str | Path) -> Path:
         output = Path(output_dir)
         _check_output_dir(output)
-        prepared = self._prepare(paper)
+        prepared = self._prepare_paper(paper)
         tex = render_latex(prepared.paper)
         bibliography = _render_bibliography(prepared.paper)
         manifest = _build_manifest(prepared.paper)
         self._commit(output, tex, bibliography, manifest, prepared.copies)
         return output
 
-    def _prepare(self, paper: Paper) -> _PreparedPaper:
-        validate_paper(paper)
+    def _fill_empty_sections(self, paper: Paper) -> Paper:
         filled_sections = tuple(
             replace(section, body=self._prose_generator.generate(section))
             if not section.body.strip()
             else section
             for section in paper.sections
         )
-        prepared = replace(paper, sections=filled_sections)
-        validate_paper(prepared)
+        return replace(paper, sections=filled_sections)
 
+    @staticmethod
+    def _plan_figure_copies(
+        paper: Paper,
+    ) -> tuple[tuple[Figure, ...], tuple[tuple[Path, Path], ...]]:
         copies: list[tuple[Path, Path]] = []
         figures: list[Figure] = []
-        for index, figure in enumerate(prepared.figures, start=1):
+        for index, figure in enumerate(paper.figures, start=1):
             try:
                 source = figure.path.expanduser()
                 exists = source.is_file()
@@ -639,17 +716,116 @@ class PaperWriter:
             )
             figures.append(replace(figure, path=emitted))
             copies.append((source, emitted))
+        return tuple(figures), tuple(copies)
+
+    def _prepare_paper(self, paper: Paper) -> _PreparedPaper:
+        validate_paper(paper)
+        prepared = self._fill_empty_sections(paper)
+        validate_paper(prepared)
+        figures, copies = self._plan_figure_copies(prepared)
         return _PreparedPaper(
-            replace(prepared, figures=tuple(figures)),
-            tuple(copies),
+            replace(prepared, figures=figures),
+            copies,
         )
+
+    @staticmethod
+    def _write_stage(
+        stage: Path,
+        tex: str,
+        bibliography: str,
+        manifest: PaperManifest,
+        copies: tuple[tuple[Path, Path], ...],
+    ) -> None:
+        (stage / "paper.tex").write_text(
+            tex, encoding="utf-8", newline="\n"
+        )
+        (stage / "references.bib").write_text(
+            bibliography, encoding="utf-8", newline="\n"
+        )
+        manifest_text = (
+            json.dumps(
+                manifest,
+                indent=2,
+                sort_keys=True,
+                ensure_ascii=False,
+            )
+            + "\n"
+        )
+        (stage / "manifest.json").write_text(
+            manifest_text, encoding="utf-8", newline="\n"
+        )
+        if copies:
+            (stage / "figures").mkdir()
+            for source, relative in copies:
+                shutil.copyfile(source, stage / relative)
+
+    @staticmethod
+    def _install_stage(output: Path, stage: Path) -> None:
+        backup: Path | None = None
+        with _commit_lock(output):
+            _check_output_dir(output)
+            try:
+                if output.exists():
+                    backup = Path(
+                        tempfile.mkdtemp(
+                            prefix=f".{output.name}.backup-",
+                            dir=output.parent,
+                        )
+                    )
+                    os.replace(output, backup)
+                os.replace(stage, output)
+            except BaseException as exc:
+                if backup is not None and backup.exists():
+                    if not output.exists():
+                        try:
+                            os.replace(backup, output)
+                        except BaseException as restore_exc:
+                            raise PaperValidationError(
+                                f"failed to restore previous output from "
+                                f"{backup}: {restore_exc}"
+                            ) from restore_exc
+                    elif not stage.exists():
+                        try:
+                            shutil.rmtree(backup)
+                        except OSError as cleanup_exc:
+                            raise PaperValidationError(
+                                f"output committed but backup {backup} "
+                                f"could not be removed: {cleanup_exc}"
+                            ) from cleanup_exc
+                        backup = None
+                    elif backup.is_dir() and not any(backup.iterdir()):
+                        try:
+                            backup.rmdir()
+                        except OSError as cleanup_exc:
+                            logger.warning(
+                                "failed to remove empty backup %s: %s",
+                                backup,
+                                cleanup_exc,
+                            )
+                        backup = None
+                    else:
+                        raise PaperValidationError(
+                            f"could not install new output; previous output "
+                            f"is preserved at {backup}"
+                        ) from exc
+                raise
+            if backup is not None:
+                cleanup_backup = backup
+                backup = None
+                try:
+                    shutil.rmtree(cleanup_backup)
+                except OSError as exc:
+                    raise PaperValidationError(
+                        f"new output committed but backup {cleanup_backup} "
+                        f"could not be removed: {exc}"
+                    ) from exc
 
     @staticmethod
     def _commit(
         output: Path,
         tex: str,
         bibliography: str,
-        manifest: Mapping[str, object],
+        manifest: PaperManifest,
         copies: tuple[tuple[Path, Path], ...],
     ) -> None:
         output.parent.mkdir(parents=True, exist_ok=True)
@@ -659,84 +835,9 @@ class PaperWriter:
                 dir=output.parent,
             )
         )
-        backup: Path | None = None
         try:
-            (stage / "paper.tex").write_text(
-                tex, encoding="utf-8", newline="\n"
-            )
-            (stage / "references.bib").write_text(
-                bibliography, encoding="utf-8", newline="\n"
-            )
-            manifest_text = (
-                json.dumps(
-                    manifest,
-                    indent=2,
-                    sort_keys=True,
-                    ensure_ascii=False,
-                )
-                + "\n"
-            )
-            (stage / "manifest.json").write_text(
-                manifest_text, encoding="utf-8", newline="\n"
-            )
-            if copies:
-                (stage / "figures").mkdir()
-                for source, relative in copies:
-                    shutil.copyfile(source, stage / relative)
-
-            with _commit_lock(output):
-                _check_output_dir(output)
-                try:
-                    if output.exists():
-                        backup = Path(
-                            tempfile.mkdtemp(
-                                prefix=f".{output.name}.backup-",
-                                dir=output.parent,
-                            )
-                        )
-                        os.replace(output, backup)
-                    os.replace(stage, output)
-                except BaseException as exc:
-                    if backup is not None and backup.exists():
-                        if not output.exists():
-                            try:
-                                os.replace(backup, output)
-                            except BaseException as restore_exc:
-                                raise PaperValidationError(
-                                    f"failed to restore previous output from "
-                                    f"{backup}: {restore_exc}"
-                                ) from restore_exc
-                        elif not stage.exists():
-                            try:
-                                shutil.rmtree(backup)
-                            except OSError as cleanup_exc:
-                                raise PaperValidationError(
-                                    f"output committed but backup {backup} "
-                                    f"could not be removed: {cleanup_exc}"
-                                ) from cleanup_exc
-                            backup = None
-                        elif backup.is_dir() and not any(backup.iterdir()):
-                            try:
-                                backup.rmdir()
-                            except OSError:
-                                pass
-                            backup = None
-                        else:
-                            raise PaperValidationError(
-                                f"could not install new output; previous output "
-                                f"is preserved at {backup}"
-                            ) from exc
-                    raise
-                if backup is not None:
-                    cleanup_backup = backup
-                    backup = None
-                    try:
-                        shutil.rmtree(cleanup_backup)
-                    except OSError as exc:
-                        raise PaperValidationError(
-                            f"new output committed but backup {cleanup_backup} "
-                            f"could not be removed: {exc}"
-                        ) from exc
+            PaperWriter._write_stage(stage, tex, bibliography, manifest, copies)
+            PaperWriter._install_stage(output, stage)
         finally:
             shutil.rmtree(stage, ignore_errors=True)
 
@@ -858,7 +959,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 
-    citations = {key for section in paper.sections for key in section.cites}
+    citations = _cited_keys(paper)
     print(f"sections: {len(paper.sections)}")
     print(f"figures: {len(paper.figures)}")
     print(f"citations: {len(citations)}")

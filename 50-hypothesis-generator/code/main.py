@@ -69,14 +69,25 @@ _VARIABLE_SPLIT_RE = re.compile(r"[,;]")
 _TOKEN_RE = re.compile(r"[^\W_]+")
 
 
-def parse_response(response: str) -> ParsedDraft:
-    """Parse one tagged sampler response.
+def _require_positive_int(value: object, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{name} must be an integer of at least 1")
+    return value
 
-    Required tags are CLAIM, VARIABLES, and METRIC.  BASELINE is optional.
-    Tag names are case-insensitive, but each tag may appear at most once.
-    Lines that do not start with a recognised tag are ignored.
-    """
 
+def _require_finite_number(value: object, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a number")
+    try:
+        number = float(value)
+    except (OverflowError, ValueError) as exc:
+        raise ValueError(f"{name} must be finite") from exc
+    if not math.isfinite(number):
+        raise ValueError(f"{name} must be finite")
+    return number
+
+
+def _collect_tags(response: object) -> dict[str, str]:
     if not isinstance(response, str):
         raise HypothesisParseError("response must be a string")
     tags: dict[str, str] = {}
@@ -85,6 +96,27 @@ def parse_response(response: str) -> ParsedDraft:
         if name in tags:
             raise HypothesisParseError(f"duplicate {name} tag")
         tags[name] = match.group(2).strip()
+    return tags
+
+
+def _split_variables(raw: str) -> list[str]:
+    variables: list[str] = []
+    for raw_variable in _VARIABLE_SPLIT_RE.split(raw):
+        variable = raw_variable.strip()
+        if variable and variable not in variables:
+            variables.append(variable)
+    return variables
+
+
+def parse_response(response: str) -> ParsedDraft:
+    """Parse one tagged sampler response.
+
+    Required tags are CLAIM, VARIABLES, and METRIC.  BASELINE is optional.
+    Tag names are case-insensitive, but each tag may appear at most once.
+    Lines that do not start with a recognised tag are ignored.
+    """
+
+    tags = _collect_tags(response)
 
     claim = tags.get("CLAIM", "").strip()
     variables_raw = tags.get("VARIABLES", "").strip()
@@ -100,11 +132,7 @@ def parse_response(response: str) -> ParsedDraft:
     if not metric:
         raise HypothesisParseError("missing or empty METRIC tag")
 
-    variables: list[str] = []
-    for raw_variable in _VARIABLE_SPLIT_RE.split(variables_raw):
-        variable = raw_variable.strip()
-        if variable and variable not in variables:
-            variables.append(variable)
+    variables = _split_variables(variables_raw)
     if not variables:
         raise HypothesisParseError("VARIABLES tag contains no names")
 
@@ -129,12 +157,7 @@ def embed(text: str, dimensions: int = 256) -> tuple[float, ...]:
     salted per process.  An empty token stream produces an all-zero vector.
     """
 
-    if (
-        isinstance(dimensions, bool)
-        or not isinstance(dimensions, int)
-        or dimensions < 1
-    ):
-        raise ValueError("dimensions must be an integer of at least 1")
+    dimensions = _require_positive_int(dimensions, "dimensions")
 
     vector = [0.0] * dimensions
     for token in tokenize(text):
@@ -197,24 +220,11 @@ class GeneratorConfig:
     embedding_dimensions: int = 256
 
     def __post_init__(self) -> None:
-        if (
-            isinstance(self.n_passes, bool)
-            or not isinstance(self.n_passes, int)
-            or self.n_passes < 1
-        ):
-            raise ValueError("n_passes must be an integer of at least 1")
+        _require_positive_int(self.n_passes, "n_passes")
 
         for name in ("t_min", "t_max", "novelty_threshold",
                      "w_novelty", "w_specificity", "w_testability"):
-            value = getattr(self, name)
-            if isinstance(value, bool) or not isinstance(value, (int, float)):
-                raise ValueError(f"{name} must be a number")
-            try:
-                number = float(value)
-            except (OverflowError, ValueError) as exc:
-                raise ValueError(f"{name} must be finite") from exc
-            if not math.isfinite(number):
-                raise ValueError(f"{name} must be finite")
+            _require_finite_number(getattr(self, name), name)
         if self.t_min < 0.0:
             raise ValueError("t_min must be non-negative")
         if self.t_max < self.t_min:
@@ -228,18 +238,8 @@ class GeneratorConfig:
         if not any(weight > 0.0 for weight in weights):
             raise ValueError("at least one rank weight must be positive")
 
-        if (
-            isinstance(self.specificity_target, bool)
-            or not isinstance(self.specificity_target, int)
-            or self.specificity_target < 1
-        ):
-            raise ValueError("specificity_target must be an integer of at least 1")
-        if (
-            isinstance(self.embedding_dimensions, bool)
-            or not isinstance(self.embedding_dimensions, int)
-            or self.embedding_dimensions < 1
-        ):
-            raise ValueError("embedding_dimensions must be an integer of at least 1")
+        _require_positive_int(self.specificity_target, "specificity_target")
+        _require_positive_int(self.embedding_dimensions, "embedding_dimensions")
 
     def schedule(self) -> tuple[float, ...]:
         """Return n_passes evenly spaced temperatures from t_min to t_max."""
@@ -271,7 +271,7 @@ class MockLLM:
 
     def __init__(
         self,
-        responses: Mapping[tuple[str, int], Sequence[str]],
+        responses: Mapping[tuple[str, int], str | Sequence[str]],
     ) -> None:
         self._responses: dict[tuple[str, int], tuple[str, ...]] = {}
         for key, value in responses.items():
@@ -430,8 +430,7 @@ def demo_table() -> dict[tuple[str, int], tuple[str, ...]]:
 def specificity_score(variables: Sequence[str], target: int) -> float:
     """Score the count of unique concrete variables against a target count."""
 
-    if isinstance(target, bool) or not isinstance(target, int) or target < 1:
-        raise ValueError("target must be an integer of at least 1")
+    target = _require_positive_int(target, "target")
     return min(len(set(variables)) / target, 1.0)
 
 
@@ -482,6 +481,32 @@ class HypothesisGenerator:
         self.seed = seed
         self.last_report: GenerationReport | None = None
 
+    def _make_hypothesis(
+        self,
+        draft: ParsedDraft,
+        novelty: float,
+        pass_index: int,
+        temperature: float,
+        hypothesis_id: int,
+    ) -> Hypothesis:
+        specificity = specificity_score(
+            draft.variables,
+            self.config.specificity_target,
+        )
+        testability = testability_score(draft.metric, draft.baseline_ref)
+        score = rank_score(novelty, specificity, testability, self.config)
+        return Hypothesis(
+            id=hypothesis_id,
+            text=draft.text,
+            variables=draft.variables,
+            metric=draft.metric,
+            baseline_ref=draft.baseline_ref,
+            draft_pass=pass_index,
+            temperature=temperature,
+            novelty_score=novelty,
+            rank_score=score,
+        )
+
     def run(self, seed_prompt: str) -> list[Hypothesis]:
         """Generate, filter, and rank a fresh hypothesis queue."""
 
@@ -513,22 +538,12 @@ class HypothesisGenerator:
                 duplicates_rejected += 1
                 continue
 
-            specificity = specificity_score(
-                draft.variables,
-                self.config.specificity_target,
-            )
-            testability = testability_score(draft.metric, draft.baseline_ref)
-            score = rank_score(novelty, specificity, testability, self.config)
-            hypothesis = Hypothesis(
-                id=len(survivors) + 1,
-                text=draft.text,
-                variables=draft.variables,
-                metric=draft.metric,
-                baseline_ref=draft.baseline_ref,
-                draft_pass=pass_index,
-                temperature=temperature,
-                novelty_score=novelty,
-                rank_score=score,
+            hypothesis = self._make_hypothesis(
+                draft,
+                novelty,
+                pass_index,
+                temperature,
+                len(survivors) + 1,
             )
             survivors.append((hypothesis, embedding))
 

@@ -91,7 +91,7 @@ class NoOpReviser:
 class ValidationTests(unittest.TestCase):
     def test_suggestion_validation_rejects_bad_dimension_and_empty_fields(self) -> None:
         with self.assertRaisesRegex(CritiqueError, "unknown dimension"):
-            Suggestion("style", "introduction", "Improve it.")
+            Suggestion(cast(Any, "style"), "introduction", "Improve it.")
         with self.assertRaisesRegex(CritiqueError, "target must be non-empty"):
             Suggestion("clarity", "   ", "Improve it.")
         with self.assertRaisesRegex(CritiqueError, "edit must be non-empty"):

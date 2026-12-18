@@ -11,7 +11,7 @@ import tempfile
 import unittest
 import zlib
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from unittest import mock
 
 from code.main import (
@@ -542,7 +542,10 @@ class HardeningTests(unittest.TestCase):
             for index, writer in enumerate((NoneWriter(), ElsewhereWriter())):
                 with self.subTest(writer=type(writer).__name__):
                     with self.assertRaises(DemoError):
-                        run_demo(root / f"out-{index}", writer=writer)
+                        run_demo(
+                            root / f"out-{index}",
+                            writer=cast(Any, writer),
+                        )
             with self.assertRaises(DemoError):
                 run_demo(root / "out-utf8", writer=InvalidUtf8Writer())
 

@@ -16,6 +16,7 @@ import binascii
 import hashlib
 import importlib.util
 import json
+import logging
 import math
 import os
 import re
@@ -30,12 +31,14 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType, ModuleType
-from typing import Any, cast
+from typing import Any, Protocol, cast
 
 try:
     import fcntl as _fcntl
 except ImportError:  # pragma: no cover - non-POSIX fallback
     _fcntl = cast(Any, None)
+
+logger = logging.getLogger(__name__)
 
 _ROOT = Path(__file__).resolve().parents[2]
 
@@ -56,9 +59,113 @@ class NoTriggerError(BestResultError):
     """No branch crossed the paper threshold, so no paper can be written."""
 
 
-def _load_lesson(
-    relative: str, module_name: str, symbols: tuple[str, ...]
-) -> ModuleType:
+class _HypothesisLike(Protocol):
+    id: str
+    branch: str
+    payload: Mapping[str, object]
+
+
+class _ResultLike(Protocol):
+    hypothesis_id: str
+    branch: str
+    reward: float
+    payload: Mapping[str, object]
+
+
+class _TraceEventLike(Protocol):
+    kind: str
+    hypothesis_id: str | None
+    detail: Mapping[str, object]
+
+
+class _PaperTriggerLike(Protocol):
+    branch: str
+    mean_reward: float
+    runs: int
+    hypothesis_id: str
+
+
+class _BranchReportLike(Protocol):
+    branch: str
+    runs: int
+    reward_sum: float
+    mean_reward: float
+    ucb: float
+    pruned: bool
+
+
+class _ScheduleReportLike(Protocol):
+    events: Sequence[_TraceEventLike]
+    paper_triggers: Sequence[_PaperTriggerLike]
+    branches: Mapping[str, _BranchReportLike]
+    experiments_started: int
+    experiments_run: int
+    hypotheses_remaining: int
+    stop_reason: str
+
+    def failed_experiments(self) -> tuple[tuple[str | None, str], ...]:
+        ...
+
+
+class _MiniSectionLike(Protocol):
+    id: str
+    title: str
+    body: str
+    citation_refs: Sequence[str]
+
+
+class _MiniPaperLike(Protocol):
+    title: str
+    abstract: str
+    sections: Sequence[_MiniSectionLike]
+    originality_tag: str
+
+
+class _LoopResultLike(Protocol):
+    draft: _MiniPaperLike
+    trace: Sequence[object]
+    verdict: str
+    rounds: int
+    converged: bool
+    final_scores: Mapping[str, float]
+
+
+class _FigureLike(Protocol):
+    id: str
+    path: Path
+    caption: str
+    label: str
+
+
+class _FullSectionLike(Protocol):
+    id: str
+    title: str
+    body: str
+    cites: Sequence[str]
+    figures: Sequence[str]
+
+
+class _BibEntryLike(Protocol):
+    key: str
+    fields: Mapping[str, str]
+    entry_type: str
+
+
+class _FullPaperLike(Protocol):
+    title: str
+    abstract: str
+    authors: Sequence[str]
+    sections: Sequence[_FullSectionLike]
+    figures: Sequence[_FigureLike]
+    bibliography: Sequence[_BibEntryLike]
+
+
+class _PaperWriterLike(Protocol):
+    def write(self, paper: object, output_dir: str | Path) -> object:
+        ...
+
+
+def _load_module(relative: str, module_name: str) -> ModuleType:
     """Load one lesson's ``code/main.py`` without relying on ``sys.path``.
 
     Registering the module in ``sys.modules`` before executing it is required:
@@ -74,12 +181,26 @@ def _load_lesson(
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
+    return module
 
+
+def _verify_module_contract(
+    module: ModuleType,
+    relative: str,
+    symbols: tuple[str, ...],
+) -> None:
     missing = [name for name in symbols if not hasattr(module, name)]
     if missing:
         raise UpstreamContractError(
             f"lesson {relative} is missing: {', '.join(missing)}"
         )
+
+
+def _load_lesson(
+    relative: str, module_name: str, symbols: tuple[str, ...]
+) -> ModuleType:
+    module = _load_module(relative, module_name)
+    _verify_module_contract(module, relative, symbols)
     return module
 
 
@@ -184,14 +305,23 @@ report_to_dict: Any = _require_symbol(_SCHEDULER_LESSON, "report_to_dict")
 write_json: Any = _require_symbol(_SCHEDULER_LESSON, "write_json")
 
 
+def _require_unit_reward(value: object, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise DemoError(f"{name} must be a number")
+    reward = float(value)
+    if not math.isfinite(reward) or not 0.0 <= reward <= 1.0:
+        raise DemoError(f"{name} must be finite and in [0, 1]")
+    return reward
+
+
 @dataclass(frozen=True, slots=True)
 class DemoReport:
     """The composed result of every stage, with no transformed fields."""
 
-    scheduler_report: Any
+    scheduler_report: _ScheduleReportLike
     best_branch: str
     best_reward: float
-    critic_result: Any
+    critic_result: _LoopResultLike
     paper_manifest: Mapping[str, object]
     stop_reason: str
 
@@ -203,13 +333,7 @@ class DemoReport:
         if not isinstance(self.best_branch, str) or not self.best_branch.strip():
             raise DemoError("best_branch must be non-empty")
         normalized_branch = self.best_branch.strip()
-        if isinstance(self.best_reward, bool) or not isinstance(
-            self.best_reward, (int, float)
-        ):
-            raise DemoError("best_reward must be a number")
-        reward = float(self.best_reward)
-        if not math.isfinite(reward) or not 0.0 <= reward <= 1.0:
-            raise DemoError("best_reward must be finite and in [0, 1]")
+        reward = _require_unit_reward(self.best_reward, "best_reward")
         if not isinstance(self.paper_manifest, Mapping):
             raise DemoError("paper_manifest must be a mapping")
         if self.stop_reason != self.scheduler_report.stop_reason:
@@ -240,7 +364,7 @@ class DemoReport:
         }
 
 
-def _critic_payload(result: Any) -> dict[str, object]:
+def _critic_payload(result: _LoopResultLike) -> dict[str, object]:
     """Serialize an upstream ``LoopResult`` without losing trace fields."""
 
     if not isinstance(result, LoopResult):
@@ -300,7 +424,9 @@ def _payload_int(
     return value
 
 
-def _validate_hypothesis_payload(hypothesis: Any) -> tuple[float, float, int]:
+def _validate_hypothesis_payload(
+    hypothesis: _HypothesisLike,
+) -> tuple[float, float, int]:
     if not isinstance(hypothesis, Hypothesis):
         raise DemoError("hypothesis must be a Hypothesis")
     payload = hypothesis.payload
@@ -310,7 +436,7 @@ def _validate_hypothesis_payload(hypothesis: Any) -> tuple[float, float, int]:
     return reward, delay_ms, generation
 
 
-def seed_hypotheses() -> tuple[Any, ...]:
+def seed_hypotheses() -> tuple[_HypothesisLike, ...]:
     """Return the three fixed seed hypotheses, one per research branch."""
 
     return (
@@ -332,48 +458,59 @@ def seed_hypotheses() -> tuple[Any, ...]:
     )
 
 
-def follow_up_hypothesis(seed: Any) -> Any:
+def follow_up_hypothesis(seed: _HypothesisLike) -> _HypothesisLike:
     """Return the deterministic one-step follow-up for one seed trial."""
 
     if not isinstance(seed, Hypothesis):
         raise DemoError("seed must be a Hypothesis")
     reward, delay_ms, _ = _validate_hypothesis_payload(seed)
-    return Hypothesis(
-        f"{seed.id}.f1",
-        seed.branch,
-        {
-            "reward": max(0.0, reward - 0.08),
-            "delay_ms": delay_ms,
-            "generation": 1,
-        },
+    return cast(
+        _HypothesisLike,
+        Hypothesis(
+            f"{seed.id}.f1",
+            seed.branch,
+            {
+                "reward": max(0.0, reward - 0.08),
+                "delay_ms": delay_ms,
+                "generation": 1,
+            },
+        ),
     )
 
 
-def demo_hypotheses() -> tuple[Any, ...]:
+def demo_hypotheses() -> tuple[_HypothesisLike, ...]:
     """Return the six scheduled trials: seed then follow-up per branch."""
 
     seeds = seed_hypotheses()
-    return tuple(
-        hypothesis
-        for seed in seeds
-        for hypothesis in (seed, follow_up_hypothesis(seed))
+    return cast(
+        tuple[_HypothesisLike, ...],
+        tuple(
+            hypothesis
+            for seed in seeds
+            for hypothesis in (seed, follow_up_hypothesis(seed))
+        ),
     )
 
 
-async def run_hypothesis(hypothesis: Any) -> Any:
+async def run_hypothesis(hypothesis: _HypothesisLike) -> _ResultLike:
     """Deterministic experiment runner: payload reward plus a fixed delay."""
 
     reward, delay_ms, generation = _validate_hypothesis_payload(hypothesis)
     await asyncio.sleep(delay_ms / 1000.0)
-    return Result(
-        hypothesis_id=hypothesis.id,
-        branch=hypothesis.branch,
-        reward=reward,
-        payload={"generation": generation, "delay_ms": delay_ms},
+    return cast(
+        _ResultLike,
+        Result(
+            hypothesis_id=hypothesis.id,
+            branch=hypothesis.branch,
+            reward=reward,
+            payload={"generation": generation, "delay_ms": delay_ms},
+        ),
     )
 
 
-def _run_scheduler(hypotheses: Sequence[Any]) -> Any:
+def _run_scheduler(
+    hypotheses: Sequence[_HypothesisLike],
+) -> _ScheduleReportLike:
     """Run the upstream scheduler to its self-terminating stop reason."""
 
     scheduler = IterationScheduler(
@@ -383,10 +520,10 @@ def _run_scheduler(hypotheses: Sequence[Any]) -> Any:
         max_experiments=12,
         max_seconds=10.0,
     )
-    return asyncio.run(scheduler.run())
+    return cast(_ScheduleReportLike, asyncio.run(scheduler.run()))
 
 
-def pick_best_branch(report: Any) -> Any:
+def pick_best_branch(report: _ScheduleReportLike) -> _PaperTriggerLike:
     """Pick the trigger with the highest mean reward across all branches.
 
     Ties break alphabetically by branch id. The returned object is the stored
@@ -399,7 +536,7 @@ def pick_best_branch(report: Any) -> Any:
     if not triggers:
         raise NoTriggerError("scheduler emitted no paper triggers")
 
-    best_by_branch: dict[str, Any] = {}
+    best_by_branch: dict[str, _PaperTriggerLike] = {}
     for trigger in triggers:
         if not isinstance(trigger, PaperTrigger):
             raise BestResultError("paper_triggers must contain PaperTriggers")
@@ -421,11 +558,7 @@ def pick_best_branch(report: Any) -> Any:
 def _originality_tag(mean_reward: float) -> str:
     """Map the trigger reward onto the critic's three originality tags."""
 
-    if isinstance(mean_reward, bool) or not isinstance(mean_reward, (int, float)):
-        raise DemoError("mean_reward must be a number")
-    value = float(mean_reward)
-    if not math.isfinite(value) or not 0.0 <= value <= 1.0:
-        raise DemoError("mean_reward must be finite and in [0, 1]")
+    value = _require_unit_reward(mean_reward, "mean_reward")
     if value >= 0.8:
         return "high"
     if value >= 0.6:
@@ -433,7 +566,7 @@ def _originality_tag(mean_reward: float) -> str:
     return "low"
 
 
-def build_mini_paper(trigger: Any) -> Any:
+def build_mini_paper(trigger: _PaperTriggerLike) -> _MiniPaperLike:
     """Build the two-section draft the critic loop will revise."""
 
     if not isinstance(trigger, PaperTrigger):
@@ -455,24 +588,27 @@ def build_mini_paper(trigger: Any) -> Any:
         "a benchmark measurement. The critic will add structural evidence "
         "references; those references are also synthetic."
     )
-    return MiniPaper(
-        title=f"Best Scheduled Branch: {trigger.branch}",
-        abstract=abstract,
-        sections=(
-            MiniSection("introduction", "Introduction", body=introduction),
-            MiniSection("results", "Results", body=results),
+    return cast(
+        _MiniPaperLike,
+        MiniPaper(
+            title=f"Best Scheduled Branch: {trigger.branch}",
+            abstract=abstract,
+            sections=(
+                MiniSection("introduction", "Introduction", body=introduction),
+                MiniSection("results", "Results", body=results),
+            ),
+            originality_tag=_originality_tag(trigger.mean_reward),
         ),
-        originality_tag=_originality_tag(trigger.mean_reward),
     )
 
 
-def run_critic_loop(draft: Any) -> Any:
+def run_critic_loop(draft: _MiniPaperLike) -> _LoopResultLike:
     """Run the upstream deterministic critic/reviser pair to a verdict."""
 
     if not isinstance(draft, MiniPaper):
         raise DemoError("draft must be a MiniPaper")
     critic, reviser = make_deterministic_critic_pair()
-    return CriticLoop(critic, reviser).run(draft)
+    return cast(_LoopResultLike, CriticLoop(critic, reviser).run(draft))
 
 
 def _safe_identifier(text: str) -> str:
@@ -500,7 +636,9 @@ def _bib_key(citation_ref: str) -> str:
     return key
 
 
-def _chart_caption(triggers: Sequence[Any], selected_branch: str) -> str:
+def _chart_caption(
+    triggers: Sequence[_PaperTriggerLike], selected_branch: str
+) -> str:
     """Describe every trigger value; the chart itself has no glyphs."""
 
     ordered = sorted(triggers, key=lambda trigger: trigger.branch)
@@ -515,41 +653,11 @@ def _chart_caption(triggers: Sequence[Any], selected_branch: str) -> str:
     )
 
 
-def mini_to_full_paper(
-    draft: Any,
-    *,
-    branch: str,
-    mean_reward: float,
-    figure_path: str | Path,
-    figure_caption: str,
-) -> Any:
-    """Upgrade the converged critic draft into the paper-writer contract."""
-
-    if not isinstance(draft, MiniPaper):
-        raise DemoError("draft must be a MiniPaper")
-    if not isinstance(branch, str) or not branch.strip():
-        raise DemoError("branch must be non-empty")
-    if isinstance(mean_reward, bool) or not isinstance(mean_reward, (int, float)):
-        raise DemoError("mean_reward must be a number")
-    reward = float(mean_reward)
-    if not math.isfinite(reward) or not 0.0 <= reward <= 1.0:
-        raise DemoError("mean_reward must be finite and in [0, 1]")
-    if not isinstance(figure_caption, str) or not figure_caption.strip():
-        raise DemoError("figure_caption must be non-empty")
-
-    figure_id = f"branch-{_safe_identifier(branch)}"
-    sections = tuple(draft.sections)
-    if not sections:
-        raise DemoError("draft must contain at least one section")
-    target_index = next(
-        (
-            index
-            for index, section in enumerate(sections)
-            if section.id == "results" or section.title.casefold() == "results"
-        ),
-        0 if sections else None,
-    )
-
+def _upgrade_sections(
+    sections: Sequence[_MiniSectionLike],
+    figure_id: str,
+    target_index: int,
+) -> tuple[list[Any], dict[str, str]]:
     full_sections: list[Any] = []
     first_section_for_key: dict[str, str] = {}
     for index, section in enumerate(sections):
@@ -576,8 +684,13 @@ def mini_to_full_paper(
                 figures=(figure_id,) if attaches_figure else (),
             )
         )
+    return full_sections, first_section_for_key
 
-    bibliography = tuple(
+
+def _synthetic_bibliography(
+    first_section_for_key: Mapping[str, str],
+) -> tuple[Any, ...]:
+    return tuple(
         BibEntry(
             key,
             {
@@ -592,14 +705,58 @@ def mini_to_full_paper(
         )
         for key in sorted(first_section_for_key)
     )
+
+
+def mini_to_full_paper(
+    draft: _MiniPaperLike,
+    *,
+    branch: str,
+    mean_reward: float,
+    figure_path: str | Path,
+    figure_caption: str,
+) -> _FullPaperLike:
+    """Upgrade the converged critic draft into the paper-writer contract."""
+
+    if not isinstance(draft, MiniPaper):
+        raise DemoError("draft must be a MiniPaper")
+    if not isinstance(branch, str) or not branch.strip():
+        raise DemoError("branch must be non-empty")
+    _require_unit_reward(mean_reward, "mean_reward")
+    if not isinstance(figure_caption, str) or not figure_caption.strip():
+        raise DemoError("figure_caption must be non-empty")
+
+    figure_id = f"branch-{_safe_identifier(branch)}"
+    sections = tuple(draft.sections)
+    if not sections:
+        raise DemoError("draft must contain at least one section")
+    target_index = cast(
+        int,
+        next(
+            (
+                index
+                for index, section in enumerate(sections)
+                if section.id == "results"
+                or section.title.casefold() == "results"
+            ),
+            0 if sections else None,
+        ),
+    )
+
+    full_sections, first_section_for_key = _upgrade_sections(
+        sections, figure_id, target_index
+    )
+    bibliography = _synthetic_bibliography(first_section_for_key)
     figure = Figure(figure_id, Path(figure_path), figure_caption.strip())
-    return FullPaper(
-        title=f"Scheduled Research Branch {branch}: An End-to-End Demo",
-        authors=("Pedro Monteiro", "Autonomous Research Demo"),
-        abstract=draft.abstract,
-        sections=tuple(full_sections),
-        figures=(figure,),
-        bibliography=bibliography,
+    return cast(
+        _FullPaperLike,
+        FullPaper(
+            title=f"Scheduled Research Branch {branch}: An End-to-End Demo",
+            authors=("Pedro Monteiro", "Autonomous Research Demo"),
+            abstract=draft.abstract,
+            sections=tuple(full_sections),
+            figures=(figure,),
+            bibliography=bibliography,
+        ),
     )
 
 
@@ -608,11 +765,10 @@ def _png_chunk(tag: bytes, data: bytes) -> bytes:
     return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", checksum)
 
 
-def write_reward_chart(
-    path: Path, triggers: Sequence[Any], selected_branch: str
-) -> None:
-    """Write a deterministic 480x240 RGB bar chart of trigger means."""
-
+def _render_reward_chart(
+    triggers: Sequence[_PaperTriggerLike],
+    selected_branch: str,
+) -> bytes:
     ordered = sorted(triggers, key=lambda trigger: trigger.branch)
     if not ordered:
         raise DemoError("chart requires at least one trigger")
@@ -665,7 +821,7 @@ def write_reward_chart(
     for y in range(height):
         raw.append(0)
         raw.extend(pixels[y * width * 3 : (y + 1) * width * 3])
-    png = (
+    return (
         b"\x89PNG\r\n\x1a\n"
         + _png_chunk(
             b"IHDR",
@@ -674,6 +830,16 @@ def write_reward_chart(
         + _png_chunk(b"IDAT", zlib.compress(bytes(raw), 9))
         + _png_chunk(b"IEND", b"")
     )
+
+
+def write_reward_chart(
+    path: Path,
+    triggers: Sequence[_PaperTriggerLike],
+    selected_branch: str,
+) -> None:
+    """Write a deterministic 480x240 RGB bar chart of trigger means."""
+
+    png = _render_reward_chart(triggers, selected_branch)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(png)
 
@@ -844,8 +1010,12 @@ def _publish_stage(stage: Path, output: Path) -> None:
                 elif backup.is_dir() and not any(backup.iterdir()):
                     try:
                         backup.rmdir()
-                    except OSError:
-                        pass
+                    except OSError as rmdir_exc:
+                        logger.warning(
+                            "failed to remove empty backup %s: %s",
+                            backup,
+                            rmdir_exc,
+                        )
                     backup = None
                 else:
                     raise DemoError(
@@ -865,7 +1035,7 @@ def _publish_stage(stage: Path, output: Path) -> None:
                 ) from cleanup_exc
 
 
-def _resolve_paper_dir(paper_dir: Any, expected: Path) -> Path:
+def _resolve_paper_dir(paper_dir: object, expected: Path) -> Path:
     if not isinstance(paper_dir, (str, Path)):
         raise DemoError("paper writer must return the paper directory path")
     try:
@@ -928,17 +1098,9 @@ def _validate_paper_manifest(
             )
 
 
-def run_demo(
-    output_dir: str | Path,
-    *,
-    seed: Sequence[Any] | None = None,
-    writer: Any = None,
-) -> DemoReport:
-    """Run all six stages, write the artifacts, and return the report."""
-
-    output = _normalise_output(output_dir)
-    _check_demo_output(output)
-
+def _normalise_hypotheses(
+    seed: Sequence[_HypothesisLike] | None,
+) -> tuple[_HypothesisLike, ...]:
     if seed is None:
         hypotheses = demo_hypotheses()
     else:
@@ -948,19 +1110,73 @@ def run_demo(
             raise DemoError("seed must be an iterable of hypotheses") from exc
     for hypothesis in hypotheses:
         _validate_hypothesis_payload(hypothesis)
+    return hypotheses
+
+
+def _run_stages(
+    hypotheses: Sequence[_HypothesisLike],
+) -> tuple[_ScheduleReportLike, _PaperTriggerLike, _LoopResultLike]:
     scheduler_report = _run_scheduler(hypotheses)
-    for event in scheduler_report.events:
-        if event.kind != "result":
-            continue
-        detail = event.detail
-        if isinstance(detail, Mapping) and detail.get("failed") is True:
-            raise DemoError(
-                f"experiment {event.hypothesis_id!r} failed: "
-                f"{detail.get('error', '')}"
-            )
+    for hypothesis_id, error in scheduler_report.failed_experiments():
+        raise DemoError(f"experiment {hypothesis_id!r} failed: {error}")
     trigger = pick_best_branch(scheduler_report)
     draft = build_mini_paper(trigger)
     critic_result = run_critic_loop(draft)
+    return scheduler_report, trigger, critic_result
+
+
+def _write_demo_stage(
+    stage: Path,
+    scheduler_report: _ScheduleReportLike,
+    trigger: _PaperTriggerLike,
+    critic_result: _LoopResultLike,
+    writer: _PaperWriterLike | None,
+) -> DemoReport:
+    chart = stage / "reward-chart.png"
+    write_reward_chart(chart, scheduler_report.paper_triggers, trigger.branch)
+    caption = _chart_caption(
+        scheduler_report.paper_triggers, trigger.branch
+    )
+    full_paper = mini_to_full_paper(
+        critic_result.draft,
+        branch=trigger.branch,
+        mean_reward=trigger.mean_reward,
+        figure_path=chart,
+        figure_caption=caption,
+    )
+
+    active_writer: _PaperWriterLike = (
+        PaperWriter(MockProseGenerator()) if writer is None else writer
+    )
+    paper_dir = active_writer.write(full_paper, stage / "paper")
+    resolved_paper = _resolve_paper_dir(paper_dir, stage / "paper")
+    manifest = _read_json_object(resolved_paper / "manifest.json")
+    _validate_paper_manifest(manifest, resolved_paper)
+    demo_report = DemoReport(
+        scheduler_report=scheduler_report,
+        best_branch=trigger.branch,
+        best_reward=trigger.mean_reward,
+        critic_result=critic_result,
+        paper_manifest=manifest,
+        stop_reason=scheduler_report.stop_reason,
+    )
+    write_json(stage / "demo-report.json", demo_report.to_dict())
+    write_json(stage / "demo-digest.json", report_digest(demo_report))
+    return demo_report
+
+
+def run_demo(
+    output_dir: str | Path,
+    *,
+    seed: Sequence[_HypothesisLike] | None = None,
+    writer: _PaperWriterLike | None = None,
+) -> DemoReport:
+    """Run all six stages, write the artifacts, and return the report."""
+
+    output = _normalise_output(output_dir)
+    _check_demo_output(output)
+    hypotheses = _normalise_hypotheses(seed)
+    scheduler_report, trigger, critic_result = _run_stages(hypotheses)
 
     try:
         output.parent.mkdir(parents=True, exist_ok=True)
@@ -975,38 +1191,13 @@ def run_demo(
 
     try:
         try:
-            chart = stage / "reward-chart.png"
-            write_reward_chart(
-                chart, scheduler_report.paper_triggers, trigger.branch
+            demo_report = _write_demo_stage(
+                stage,
+                scheduler_report,
+                trigger,
+                critic_result,
+                writer,
             )
-            caption = _chart_caption(
-                scheduler_report.paper_triggers, trigger.branch
-            )
-            full_paper = mini_to_full_paper(
-                critic_result.draft,
-                branch=trigger.branch,
-                mean_reward=trigger.mean_reward,
-                figure_path=chart,
-                figure_caption=caption,
-            )
-
-            active_writer = (
-                PaperWriter(MockProseGenerator()) if writer is None else writer
-            )
-            paper_dir = active_writer.write(full_paper, stage / "paper")
-            resolved_paper = _resolve_paper_dir(paper_dir, stage / "paper")
-            manifest = _read_json_object(resolved_paper / "manifest.json")
-            _validate_paper_manifest(manifest, resolved_paper)
-            demo_report = DemoReport(
-                scheduler_report=scheduler_report,
-                best_branch=trigger.branch,
-                best_reward=trigger.mean_reward,
-                critic_result=critic_result,
-                paper_manifest=manifest,
-                stop_reason=scheduler_report.stop_reason,
-            )
-            write_json(stage / "demo-report.json", demo_report.to_dict())
-            write_json(stage / "demo-digest.json", report_digest(demo_report))
         except OSError as exc:
             raise DemoError(f"cannot stage demo artifacts: {exc}") from exc
         try:
@@ -1018,8 +1209,14 @@ def run_demo(
         if stage.exists():
             try:
                 shutil.rmtree(stage)
-            except OSError:
-                if sys.exc_info()[0] is None:
+            except OSError as exc:
+                if sys.exc_info()[0] is not None:
+                    logger.warning(
+                        "failed to remove staging directory %s: %s",
+                        stage,
+                        exc,
+                    )
+                else:
                     raise
 
 

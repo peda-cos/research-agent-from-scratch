@@ -17,6 +17,7 @@ from typing import Literal, Protocol
 Direction = Literal["higher_is_better", "lower_is_better"]
 Scale = Literal["linear", "log"]
 VerdictLabel = Literal["improved", "regressed", "noise", "failed"]
+Terminal = Literal["ok", "timeout", "oom", "crash"]
 
 HIGHER: Direction = "higher_is_better"
 LOWER: Direction = "lower_is_better"
@@ -71,6 +72,20 @@ class _InvalidMetric(ValueError):
     """A run does not expose a usable value for the requested metric."""
 
 
+_NoiseReason = Literal[
+    "below_threshold",
+    "no_change",
+    "insufficient_seeds",
+    "not_significant",
+]
+
+
+@dataclass(frozen=True, slots=True)
+class _Decision:
+    verdict: VerdictLabel
+    noise_reason: _NoiseReason | None
+
+
 class ExperimentResultLike(Protocol):
     """Structural subset of lesson 52's ExperimentResult."""
 
@@ -78,7 +93,7 @@ class ExperimentResultLike(Protocol):
     def spec_id(self) -> str: ...
 
     @property
-    def terminal(self) -> str: ...
+    def terminal(self) -> Terminal: ...
 
     @property
     def metrics(self) -> Mapping[str, object]: ...
@@ -89,7 +104,7 @@ class RunResult:
     """Concrete result record used by tests and the demo."""
 
     spec_id: str
-    terminal: str
+    terminal: Terminal
     metrics: dict[str, object]
 
 
@@ -352,10 +367,10 @@ class Evaluator:
         except (ValueError, OverflowError, ZeroDivisionError) as exc:
             return self._failed_verdict(hypothesis_id, metric_spec, str(exc))
 
-        verdict_label = self._decide(improvement, p_value)
+        decision = self._classify(improvement, p_value)
         rationale = self._rationale(
             metric_spec,
-            verdict_label,
+            decision,
             improvement,
             p_value,
             n,
@@ -372,31 +387,31 @@ class Evaluator:
             p_value=p_value,
             significance_threshold=self.significance_threshold,
             improvement_threshold=self.improvement_threshold,
-            verdict=verdict_label,
+            verdict=decision.verdict,
             rationale=rationale,
         )
 
-    def _decide(
+    def _classify(
         self,
         improvement: float,
         p_value: float | None,
-    ) -> VerdictLabel:
+    ) -> _Decision:
         if abs(improvement) < self.improvement_threshold:
-            return "noise"
+            return _Decision("noise", "below_threshold")
         if improvement == 0.0:
-            return "noise"
-        if p_value is None or p_value > self.significance_threshold:
-            return "noise"
+            return _Decision("noise", "no_change")
+        if p_value is None:
+            return _Decision("noise", "insufficient_seeds")
+        if p_value > self.significance_threshold:
+            return _Decision("noise", "not_significant")
         if improvement > 0.0:
-            return "improved"
-        if improvement < 0.0:
-            return "regressed"
-        return "noise"
+            return _Decision("improved", None)
+        return _Decision("regressed", None)
 
     def _rationale(
         self,
         metric_spec: MetricSpec,
-        verdict_label: VerdictLabel,
+        decision: _Decision,
         improvement: float,
         p_value: float | None,
         n: int,
@@ -404,28 +419,28 @@ class Evaluator:
         magnitude = abs(improvement)
         p_text = _format_p(p_value)
 
-        if verdict_label == "improved":
+        if decision.verdict == "improved":
             return (
                 f"{metric_spec.name} improved by {magnitude:.2%} "
                 f"(p={p_text}, n={n})."
             )
-        if verdict_label == "regressed":
+        if decision.verdict == "regressed":
             return (
                 f"{metric_spec.name} regressed by {magnitude:.2%} "
                 f"(p={p_text}, n={n})."
             )
-        if abs(improvement) < self.improvement_threshold:
+        if decision.noise_reason == "below_threshold":
             return (
                 f"{metric_spec.name} changed by {magnitude:.2%}, below the "
                 f"{self.improvement_threshold:.2%} improvement threshold "
                 f"(p={p_text}, n={n})."
             )
-        if improvement == 0.0:
+        if decision.noise_reason == "no_change":
             return (
                 f"{metric_spec.name} showed no change (0.00%, "
                 f"p={p_text}, n={n})."
             )
-        if p_value is None:
+        if decision.noise_reason == "insufficient_seeds":
             seed_word = "seed" if n == 1 else "seeds"
             return (
                 f"{metric_spec.name} changed by {magnitude:.2%} but only {n} "
@@ -599,7 +614,7 @@ class Evaluator:
         return value
 
 
-def _runs(prefix: str, metric: str, values: Sequence[float]) -> list[RunResult]:
+def _runs_for(prefix: str, metric: str, values: Sequence[float]) -> list[RunResult]:
     return [
         RunResult(
             spec_id=f"{prefix}{index}",
@@ -610,114 +625,127 @@ def _runs(prefix: str, metric: str, values: Sequence[float]) -> list[RunResult]:
     ]
 
 
-def main() -> int:
-    evaluator = Evaluator()
-    cases: list[
-        tuple[int, str, MetricSpec, list[RunResult], list[RunResult]]
-    ] = [
-        (
+@dataclass(frozen=True, slots=True)
+class _DemoCase:
+    hypothesis_id: int
+    name: str
+    metric_spec: MetricSpec
+    candidates: list[RunResult]
+    baselines: list[RunResult]
+
+
+def _demo_cases() -> list[_DemoCase]:
+    return [
+        _DemoCase(
             1,
             "perplexity",
             MetricSpec("perplexity", direction=LOWER, scale=LOG),
-            _runs(
+            _runs_for(
                 "candidate",
                 "perplexity",
                 [28.0, 28.5, 28.2, 28.9, 28.4, 29.1, 28.3, 28.8],
             ),
-            _runs(
+            _runs_for(
                 "baseline",
                 "perplexity",
                 [32.0, 32.4, 31.8, 32.6, 32.2, 32.8, 32.1, 32.5],
             ),
         ),
-        (
+        _DemoCase(
             2,
             "accuracy",
             MetricSpec("accuracy", direction=HIGHER),
-            _runs(
+            _runs_for(
                 "candidate",
                 "accuracy",
                 [0.780, 0.805, 0.790, 0.815, 0.775, 0.800],
             ),
-            _runs(
+            _runs_for(
                 "baseline",
                 "accuracy",
                 [0.810, 0.830, 0.820, 0.840, 0.800, 0.830],
             ),
         ),
-        (
+        _DemoCase(
             3,
             "throughput",
             MetricSpec("throughput", direction=HIGHER),
-            _runs(
+            _runs_for(
                 "candidate",
                 "throughput",
                 [100.5, 102.4, 98.3, 101.2, 99.2, 100.3],
             ),
-            _runs(
+            _runs_for(
                 "baseline",
                 "throughput",
                 [100.0, 102.0, 98.0, 101.0, 99.0, 100.0],
             ),
         ),
-        (
+        _DemoCase(
             4,
             "latency",
             MetricSpec("latency", direction=LOWER),
-            _runs(
+            _runs_for(
                 "candidate",
                 "latency",
                 [96.0, 118.0, 80.0, 112.0, 94.0],
             ),
-            _runs(
+            _runs_for(
                 "baseline",
                 "latency",
                 [100.0, 120.0, 90.0, 110.0, 100.0],
             ),
         ),
-        (
+        _DemoCase(
             5,
             "perplexity_failed",
             MetricSpec("perplexity", direction=LOWER, scale=LOG),
             [RunResult("exp_failed", "timeout", {"seed": 1})],
-            _runs("baseline", "perplexity", [32.0]),
+            _runs_for("baseline", "perplexity", [32.0]),
         ),
     ]
 
+
+def _print_verdict(name: str, verdict: Verdict) -> None:
+    improvement_text = (
+        "n/a"
+        if verdict.verdict == "failed"
+        else f"{verdict.improvement:+.2%}"
+    )
+    candidate_mean_text = (
+        "n/a"
+        if math.isnan(verdict.candidate_mean)
+        else f"{verdict.candidate_mean:.6f}"
+    )
+    baseline_mean_text = (
+        "n/a"
+        if math.isnan(verdict.baseline_mean)
+        else f"{verdict.baseline_mean:.6f}"
+    )
+    print(
+        f"{name}: verdict={verdict.verdict} "
+        f"improvement={improvement_text} "
+        f"p={_format_p(verdict.p_value)} "
+        f"candidate_mean={candidate_mean_text} "
+        f"baseline_mean={baseline_mean_text}"
+    )
+    print(f"  rationale: {verdict.rationale}")
+
+
+def main() -> int:
+    evaluator = Evaluator()
+
     print("Result Evaluator demo")
     labels: list[VerdictLabel] = []
-    for hypothesis_id, name, metric_spec, candidates, baselines in cases:
+    for case in _demo_cases():
         verdict = evaluator.evaluate(
-            hypothesis_id,
-            metric_spec,
-            candidates,
-            baselines,
+            case.hypothesis_id,
+            case.metric_spec,
+            case.candidates,
+            case.baselines,
         )
         labels.append(verdict.verdict)
-
-        improvement_text = (
-            "n/a"
-            if verdict.verdict == "failed"
-            else f"{verdict.improvement:+.2%}"
-        )
-        candidate_mean_text = (
-            "n/a"
-            if math.isnan(verdict.candidate_mean)
-            else f"{verdict.candidate_mean:.6f}"
-        )
-        baseline_mean_text = (
-            "n/a"
-            if math.isnan(verdict.baseline_mean)
-            else f"{verdict.baseline_mean:.6f}"
-        )
-        print(
-            f"{name}: verdict={verdict.verdict} "
-            f"improvement={improvement_text} "
-            f"p={_format_p(verdict.p_value)} "
-            f"candidate_mean={candidate_mean_text} "
-            f"baseline_mean={baseline_mean_text}"
-        )
-        print(f"  rationale: {verdict.rationale}")
+        _print_verdict(case.name, verdict)
 
     expected: list[VerdictLabel] = [
         "improved",

@@ -5,9 +5,9 @@ import math
 import re
 import time
 from collections import Counter
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Protocol, TypeAlias, TypedDict, Union
 
 
 @dataclass(slots=True)
@@ -606,6 +606,11 @@ def build_corpus() -> list[Paper]:
                 )
             )
 
+    _link_citations(papers)
+    return papers
+
+
+def _link_citations(papers: list[Paper]) -> None:
     by_id = {paper.id: paper for paper in papers}
     for paper in papers:
         for reference in paper.references:
@@ -614,11 +619,37 @@ def build_corpus() -> list[Paper]:
                 cited.citations.append(paper.id)
     for paper in papers:
         paper.citations.sort()
-    return papers
+
+
+class ArxivRecord(TypedDict):
+    id: str
+    title: str
+    abstract: str
+    year: int
+    authors: list[str]
+
+
+class S2Record(TypedDict):
+    id: str
+    title: str
+    abstract: str
+    year: int
+    authors: list[str]
+    references: list[str]
+    citations: list[str]
+
+
+class S2EdgeRecord(TypedDict):
+    id: str
+    references: list[str]
+    citations: list[str]
+
+
+CorpusRecord: TypeAlias = Union[ArxivRecord, S2Record, S2EdgeRecord]
 
 
 class CorpusClient(Protocol):
-    def fetch_records(self) -> list[dict[str, object]]:
+    def fetch_records(self) -> list[CorpusRecord]:
         """Return normalized records for one external catalog."""
         ...
 
@@ -627,42 +658,49 @@ class ArxivMockClient:
     def __init__(self, corpus: Sequence[Paper] | None = None) -> None:
         self._corpus = list(corpus) if corpus is not None else build_corpus()
 
-    def fetch_records(self) -> list[dict[str, object]]:
-        return [
-            {
-                "id": paper.id,
-                "title": paper.title,
-                "abstract": paper.abstract,
-                "year": paper.year,
-                "authors": list(paper.authors),
-            }
-            for paper in self._corpus
-            if paper.source == "arxiv"
-        ]
+    def fetch_records(self) -> list[CorpusRecord]:
+        records: list[CorpusRecord] = []
+        for paper in self._corpus:
+            if paper.source == "arxiv":
+                records.append(
+                    ArxivRecord(
+                        id=paper.id,
+                        title=paper.title,
+                        abstract=paper.abstract,
+                        year=paper.year,
+                        authors=list(paper.authors),
+                    )
+                )
+        return records
 
 
 class SemanticScholarMockClient:
     def __init__(self, corpus: Sequence[Paper] | None = None) -> None:
         self._corpus = list(corpus) if corpus is not None else build_corpus()
 
-    def fetch_records(self) -> list[dict[str, object]]:
-        records: list[dict[str, object]] = []
+    def fetch_records(self) -> list[CorpusRecord]:
+        records: list[CorpusRecord] = []
         for paper in self._corpus:
-            record: dict[str, object] = {
-                "id": paper.id,
-                "references": list(paper.references),
-                "citations": list(paper.citations),
-            }
             if paper.source == "s2":
-                record.update(
-                    {
-                        "title": paper.title,
-                        "abstract": paper.abstract,
-                        "year": paper.year,
-                        "authors": list(paper.authors),
-                    }
+                records.append(
+                    S2Record(
+                        id=paper.id,
+                        title=paper.title,
+                        abstract=paper.abstract,
+                        year=paper.year,
+                        authors=list(paper.authors),
+                        references=list(paper.references),
+                        citations=list(paper.citations),
+                    )
                 )
-            records.append(record)
+            else:
+                records.append(
+                    S2EdgeRecord(
+                        id=paper.id,
+                        references=list(paper.references),
+                        citations=list(paper.citations),
+                    )
+                )
         return records
 
 
@@ -807,18 +845,23 @@ def _finite_number(value: object, name: str) -> float:
     return number
 
 
+def _validate_bm25_parameters(k1: object, b: object) -> tuple[float, float]:
+    k1_value = _finite_number(k1, "k1")
+    if k1_value < 0:
+        raise ValueError("k1 must be finite and non-negative")
+    b_value = _finite_number(b, "b")
+    if not 0.0 <= b_value <= 1.0:
+        raise ValueError("b must be finite and between 0 and 1")
+    return k1_value, b_value
+
+
 class BM25Index:
     """Okapi BM25 over paper abstracts using plain dictionaries."""
 
     def __init__(
         self, papers: Iterable[Paper], k1: float = 1.5, b: float = 0.75
     ) -> None:
-        k1_value = _finite_number(k1, "k1")
-        if k1_value < 0:
-            raise ValueError("k1 must be finite and non-negative")
-        b_value = _finite_number(b, "b")
-        if not 0.0 <= b_value <= 1.0:
-            raise ValueError("b must be finite and between 0 and 1")
+        k1_value, b_value = _validate_bm25_parameters(k1, b)
 
         self.k1 = k1_value
         self.b = b_value
@@ -926,12 +969,7 @@ class RetrievalConfig:
     w_recency: float = 0.2
 
     def __post_init__(self) -> None:
-        k1_value = _finite_number(self.k1, "k1")
-        if k1_value < 0:
-            raise ValueError("k1 must be finite and non-negative")
-        b_value = _finite_number(self.b, "b")
-        if not 0.0 <= b_value <= 1.0:
-            raise ValueError("b must be finite and between 0 and 1")
+        _validate_bm25_parameters(self.k1, self.b)
         if isinstance(self.max_hops, bool) or not isinstance(self.max_hops, int):
             raise ValueError("max_hops must be an integer between 0 and 2")
         if not 0 <= self.max_hops <= 2:
@@ -974,6 +1012,14 @@ class RetrievalResult:
     hits: list[ScoredPaper]
     metrics: RetrievalMetrics
 
+    @property
+    def lexical_hits(self) -> list[ScoredPaper]:
+        return [hit for hit in self.hits if hit.graph_distance == 0]
+
+    @property
+    def graph_only_hits(self) -> list[ScoredPaper]:
+        return [hit for hit in self.hits if hit.graph_distance > 0]
+
 
 class RetrievalClient:
     """Own both retrieval passes, merge, and ranking."""
@@ -983,8 +1029,11 @@ class RetrievalClient:
         arxiv_client: CorpusClient,
         s2_client: CorpusClient,
         config: RetrievalConfig | None = None,
+        *,
+        clock: Callable[[], float] = time.perf_counter,
     ) -> None:
         self.config = config if config is not None else RetrievalConfig()
+        self._clock = clock
         self.papers = load_corpus(arxiv_client, s2_client)
         self._by_id = {paper.id: paper for paper in self.papers}
         self._index = BM25Index(self.papers, self.config.k1, self.config.b)
@@ -992,16 +1041,73 @@ class RetrievalClient:
         self._min_year = min((paper.year for paper in self.papers), default=0)
         self._max_year = max((paper.year for paper in self.papers), default=0)
 
+    @property
+    def year_range(self) -> tuple[int, int]:
+        return self._min_year, self._max_year
+
+    @property
+    def source_counts(self) -> Counter[str]:
+        return Counter(paper.source for paper in self.papers)
+
+    def _build_hit(
+        self,
+        paper_id: str,
+        lexical_scores: Mapping[str, float],
+        distances: Mapping[str, int],
+        max_bm25: float,
+    ) -> ScoredPaper:
+        paper = self._by_id[paper_id]
+        year_span = self._max_year - self._min_year
+        bm25_score = lexical_scores.get(paper_id, 0.0)
+        graph_distance = 0 if paper_id in lexical_scores else distances[paper_id]
+        graph_score = GRAPH_SCORES[graph_distance]
+        bm25_score_norm = bm25_score / max_bm25
+        recency_score = (
+            0.0
+            if year_span == 0
+            else (paper.year - self._min_year) / year_span
+        )
+        final_score = (
+            self.config.w_bm25 * bm25_score_norm
+            + self.config.w_graph * graph_score
+            + self.config.w_recency * recency_score
+        )
+        return ScoredPaper(
+            paper=paper,
+            bm25_score=bm25_score,
+            bm25_score_norm=bm25_score_norm,
+            graph_distance=graph_distance,
+            graph_score=graph_score,
+            recency_score=recency_score,
+            final_score=final_score,
+        )
+
+    def _build_result(
+        self,
+        query: str,
+        hits: list[ScoredPaper],
+        started: float,
+    ) -> RetrievalResult:
+        hits.sort(key=lambda hit: (-hit.final_score, hit.paper.id))
+        elapsed = (self._clock() - started) * 1000.0
+        hit_count = len(hits)
+        average_score = (
+            math.fsum(hit.final_score for hit in hits) / hit_count
+            if hit_count
+            else 0.0
+        )
+        top_score = hits[0].final_score if hits else 0.0
+        return RetrievalResult(
+            query=query,
+            hits=hits,
+            metrics=RetrievalMetrics(hit_count, average_score, top_score, elapsed),
+        )
+
     def retrieve(self, query: str) -> RetrievalResult:
-        started = time.perf_counter()
+        started = self._clock()
         lexical = self._index.search(query)
         if not lexical:
-            elapsed = (time.perf_counter() - started) * 1000.0
-            return RetrievalResult(
-                query=query,
-                hits=[],
-                metrics=RetrievalMetrics(0, 0.0, 0.0, elapsed),
-            )
+            return self._build_result(query, [], started)
 
         lexical_scores = dict(lexical)
         seeds = [paper_id for paper_id, _ in lexical[: self.config.seed_k]]
@@ -1013,46 +1119,11 @@ class RetrievalClient:
                 merged_ids.add(paper_id)
 
         max_bm25 = max(lexical_scores.values())
-        year_span = self._max_year - self._min_year
-        hits: list[ScoredPaper] = []
-        for paper_id in merged_ids:
-            paper = self._by_id[paper_id]
-            bm25_score = lexical_scores.get(paper_id, 0.0)
-            graph_distance = 0 if paper_id in lexical_scores else distances[paper_id]
-            graph_score = GRAPH_SCORES[graph_distance]
-            bm25_score_norm = bm25_score / max_bm25
-            recency_score = (
-                0.0
-                if year_span == 0
-                else (paper.year - self._min_year) / year_span
-            )
-            final_score = (
-                self.config.w_bm25 * bm25_score_norm
-                + self.config.w_graph * graph_score
-                + self.config.w_recency * recency_score
-            )
-            hits.append(
-                ScoredPaper(
-                    paper=paper,
-                    bm25_score=bm25_score,
-                    bm25_score_norm=bm25_score_norm,
-                    graph_distance=graph_distance,
-                    graph_score=graph_score,
-                    recency_score=recency_score,
-                    final_score=final_score,
-                )
-            )
-
-        hits.sort(key=lambda hit: (-hit.final_score, hit.paper.id))
-        elapsed = (time.perf_counter() - started) * 1000.0
-        hit_count = len(hits)
-        average_score = math.fsum(hit.final_score for hit in hits) / hit_count
-        top_score = hits[0].final_score if hits else 0.0
-        return RetrievalResult(
-            query=query,
-            hits=hits,
-            metrics=RetrievalMetrics(hit_count, average_score, top_score, elapsed),
-        )
+        hits = [
+            self._build_hit(paper_id, lexical_scores, distances, max_bm25)
+            for paper_id in merged_ids
+        ]
+        return self._build_result(query, hits, started)
 
 
 DEMO_QUERY = "sparse attention for long context inference"
@@ -1063,10 +1134,6 @@ def _positive_int(value: str) -> int:
     if parsed < 1:
         raise argparse.ArgumentTypeError("value must be a positive integer")
     return parsed
-
-
-def _source_counts(papers: Iterable[Paper]) -> Counter[str]:
-    return Counter(paper.source for paper in papers)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -1094,11 +1161,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     result = client.retrieve(args.query)
 
-    lexical_hits = sum(1 for hit in result.hits if hit.graph_distance == 0)
-    graph_only = [hit for hit in result.hits if hit.graph_distance > 0]
-    sources = _source_counts(client.papers)
-    min_year = min((paper.year for paper in client.papers), default=0)
-    max_year = max((paper.year for paper in client.papers), default=0)
+    lexical_hits = len(result.lexical_hits)
+    graph_only = result.graph_only_hits
+    sources = client.source_counts
+    min_year, max_year = client.year_range
 
     lines = [
         "Literature Retrieval demo",

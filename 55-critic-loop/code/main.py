@@ -18,19 +18,24 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
-from typing import Protocol
+from typing import Literal, Protocol, TypedDict, get_args
 
 
-DIMENSIONS: tuple[str, ...] = (
+Dimension = Literal[
     "clarity",
     "novelty",
     "evidence",
     "methodology",
     "related_work",
-)
-FINAL_VERDICTS: tuple[str, ...] = ("target", "plateau", "budget")
-TRACE_VERDICTS: tuple[str, ...] = ("continue", *FINAL_VERDICTS)
-ORIGINALITY_TAGS: tuple[str, ...] = ("low", "medium", "high")
+]
+FinalVerdict = Literal["target", "plateau", "budget"]
+TraceVerdict = Literal["continue", "target", "plateau", "budget"]
+OriginalityTag = Literal["low", "medium", "high"]
+
+DIMENSIONS: tuple[Dimension, ...] = get_args(Dimension)
+FINAL_VERDICTS: tuple[FinalVerdict, ...] = get_args(FinalVerdict)
+TRACE_VERDICTS: tuple[TraceVerdict, ...] = get_args(TraceVerdict)
+ORIGINALITY_TAGS: tuple[OriginalityTag, ...] = get_args(OriginalityTag)
 
 
 class CritiqueError(ValueError):
@@ -45,11 +50,26 @@ class CriticLoopError(ValueError):
     """The loop is misconfigured or a participant breaks the protocol."""
 
 
+def _require_bounded_score(
+    value: object,
+    label: str,
+    error_type: type[ValueError],
+) -> float:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(float(value))
+        or not 0.0 <= float(value) <= 10.0
+    ):
+        raise error_type(f"{label} must be a finite number in [0, 10]")
+    return float(value)
+
+
 @dataclass(frozen=True, slots=True)
 class Suggestion:
     """One targeted revision: a dimension, a section target, and an edit."""
 
-    dimension: str
+    dimension: Dimension
     target: str
     edit: str
 
@@ -92,19 +112,14 @@ class Critique:
         if unexpected:
             raise CritiqueError(f"unexpected dimensions: {', '.join(unexpected)}")
 
-        for dimension in DIMENSIONS:
-            value = self.scores[dimension]
-            if (
-                isinstance(value, bool)
-                or not isinstance(value, (int, float))
-                or not math.isfinite(float(value))
-                or not 0.0 <= float(value) <= 10.0
-            ):
-                raise CritiqueError(
-                    f"score for {dimension!r} must be a finite number in [0, 10]"
-                )
-
-        canonical = {dim: float(self.scores[dim]) for dim in DIMENSIONS}
+        canonical = {
+            dimension: _require_bounded_score(
+                self.scores[dimension],
+                f"score for {dimension!r}",
+                CritiqueError,
+            )
+            for dimension in DIMENSIONS
+        }
         object.__setattr__(self, "scores", MappingProxyType(canonical))
         object.__setattr__(self, "suggestions", tuple(self.suggestions))
         object.__setattr__(self, "reason", self.reason.strip())
@@ -231,8 +246,84 @@ def _score_paper(paper: Paper) -> dict[str, float]:
     return {dimension: round(values[dimension], 3) for dimension in DIMENSIONS}
 
 
+def _ceiling_reason(scores: Mapping[str, float]) -> str:
+    below_ceiling = [
+        f"{dimension}={scores[dimension]:.3f}"
+        for dimension in DIMENSIONS
+        if scores[dimension] < 10.0
+    ]
+    if not below_ceiling:
+        return "all dimensions at ceiling"
+    return f"below ceiling: {', '.join(below_ceiling)}"
+
+
 class DeterministicCritic:
     """Scores structural signals and proposes edits that move them upward."""
+
+    @staticmethod
+    def _clarity_suggestions(
+        draft: Paper, scores: Mapping[str, float]
+    ) -> list[Suggestion]:
+        if scores["clarity"] >= 10.0:
+            return []
+        return [
+            Suggestion("clarity", section.id, CLARITY_EDIT)
+            for section in draft.sections
+        ]
+
+    @staticmethod
+    def _novelty_suggestions(scores: Mapping[str, float]) -> list[Suggestion]:
+        if scores["novelty"] >= 10.0:
+            return []
+        return [Suggestion("novelty", "metadata:originality_tag", "high")]
+
+    @staticmethod
+    def _evidence_suggestions(
+        draft: Paper, scores: Mapping[str, float]
+    ) -> list[Suggestion]:
+        if scores["evidence"] >= 10.0:
+            return []
+        suggestions: list[Suggestion] = []
+        for section in draft.sections:
+            if not section.figure_refs:
+                suggestions.append(
+                    Suggestion("evidence", section.id, EVIDENCE_EDIT)
+                )
+            if not section.citation_refs:
+                suggestions.append(
+                    Suggestion("evidence", section.id, EVIDENCE_EDIT)
+                )
+        return suggestions
+
+    @staticmethod
+    def _methodology_suggestions(
+        draft: Paper, scores: Mapping[str, float]
+    ) -> list[Suggestion]:
+        if scores["methodology"] >= 10.0:
+            return []
+        method = _find_section(draft, "Method")
+        return [
+            Suggestion(
+                "methodology",
+                method.id if method is not None else "Method",
+                METHOD_EDIT,
+            )
+        ]
+
+    @staticmethod
+    def _related_work_suggestions(
+        draft: Paper, scores: Mapping[str, float]
+    ) -> list[Suggestion]:
+        if scores["related_work"] >= 10.0:
+            return []
+        related = _find_section(draft, "Related Work")
+        return [
+            Suggestion(
+                "related_work",
+                related.id if related is not None else "Related Work",
+                RELATED_EDIT,
+            )
+        ]
 
     def critique(self, draft: Paper, round: int) -> Critique:
         section_error = _section_id_error(draft.sections)
@@ -241,65 +332,18 @@ class DeterministicCritic:
         if not draft.sections:
             raise CritiqueError("draft must contain at least one section")
         scores = _score_paper(draft)
-        suggestions: list[Suggestion] = []
-
-        if scores["clarity"] < 10.0:
-            suggestions.extend(
-                Suggestion("clarity", section.id, CLARITY_EDIT)
-                for section in draft.sections
-            )
-
-        if scores["novelty"] < 10.0:
-            suggestions.append(
-                Suggestion("novelty", "metadata:originality_tag", "high")
-            )
-
-        if scores["evidence"] < 10.0:
-            for section in draft.sections:
-                if not section.figure_refs:
-                    suggestions.append(
-                        Suggestion("evidence", section.id, EVIDENCE_EDIT)
-                    )
-                if not section.citation_refs:
-                    suggestions.append(
-                        Suggestion("evidence", section.id, EVIDENCE_EDIT)
-                    )
-
-        if scores["methodology"] < 10.0:
-            method = _find_section(draft, "Method")
-            suggestions.append(
-                Suggestion(
-                    "methodology",
-                    method.id if method is not None else "Method",
-                    METHOD_EDIT,
-                )
-            )
-
-        if scores["related_work"] < 10.0:
-            related = _find_section(draft, "Related Work")
-            suggestions.append(
-                Suggestion(
-                    "related_work",
-                    related.id if related is not None else "Related Work",
-                    RELATED_EDIT,
-                )
-            )
-
-        below_ceiling = [
-            f"{dimension}={scores[dimension]:.3f}"
-            for dimension in DIMENSIONS
-            if scores[dimension] < 10.0
+        suggestions = [
+            *self._clarity_suggestions(draft, scores),
+            *self._novelty_suggestions(scores),
+            *self._evidence_suggestions(draft, scores),
+            *self._methodology_suggestions(draft, scores),
+            *self._related_work_suggestions(draft, scores),
         ]
-        reason = (
-            "all dimensions at ceiling"
-            if not below_ceiling
-            else f"below ceiling: {', '.join(below_ceiling)}"
-        )
         return Critique(
             scores=scores,
             suggestions=tuple(suggestions),
             round=round,
-            reason=reason,
+            reason=_ceiling_reason(scores),
         )
 
 
@@ -342,6 +386,77 @@ def _append_body(body: str, edit: str) -> str:
     return f"{body.rstrip()}\n\n{edit}" if body.strip() else edit
 
 
+def _apply_novelty(suggestion: Suggestion) -> str:
+    if suggestion.target != "metadata:originality_tag":
+        raise RevisionError(
+            "novelty suggestions must target metadata:originality_tag"
+        )
+    tag = suggestion.edit.casefold()
+    if tag not in ORIGINALITY_TAGS:
+        raise RevisionError(f"unknown originality tag: {suggestion.edit!r}")
+    return tag
+
+
+def _extend_evidence_refs(
+    section: Section,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    figure_refs = section.figure_refs
+    citation_refs = section.citation_refs
+    if not figure_refs:
+        figure_refs = (
+            *figure_refs,
+            _next_ref(f"fig:{section.id}-", figure_refs),
+        )
+    elif not citation_refs:
+        citation_refs = (
+            *citation_refs,
+            _next_ref(f"cite:{section.id}-", citation_refs),
+        )
+    else:
+        figure_refs = (
+            *figure_refs,
+            _next_ref(f"fig:{section.id}-", figure_refs),
+        )
+    return figure_refs, citation_refs
+
+
+def _apply_section_suggestion(
+    sections: list[Section],
+    suggestion: Suggestion,
+) -> None:
+    index = _resolve_index(sections, suggestion.target)
+    if index is None:
+        canonical = {
+            "methodology": "method",
+            "related_work": "related work",
+        }.get(suggestion.dimension)
+        if canonical is None or _normalise_title(suggestion.target) != canonical:
+            raise RevisionError(
+                f"suggestion targets unknown section: {suggestion.target!r}"
+            )
+        section_id = _unique_slug(
+            _slugify(suggestion.target),
+            {section.id for section in sections},
+        )
+        sections.append(
+            Section(section_id, suggestion.target, body=suggestion.edit)
+        )
+        return
+
+    section = sections[index]
+    body = _append_body(section.body, suggestion.edit)
+    figure_refs = section.figure_refs
+    citation_refs = section.citation_refs
+    if suggestion.dimension == "evidence":
+        figure_refs, citation_refs = _extend_evidence_refs(section)
+    sections[index] = replace(
+        section,
+        body=body,
+        figure_refs=figure_refs,
+        citation_refs=citation_refs,
+    )
+
+
 class DeterministicReviser:
     """Applies suggestions as targeted appends and structured evidence refs."""
 
@@ -354,63 +469,9 @@ class DeterministicReviser:
 
         for suggestion in suggestions:
             if suggestion.dimension == "novelty":
-                if suggestion.target != "metadata:originality_tag":
-                    raise RevisionError(
-                        "novelty suggestions must target metadata:originality_tag"
-                    )
-                tag = suggestion.edit.casefold()
-                if tag not in ORIGINALITY_TAGS:
-                    raise RevisionError(
-                        f"unknown originality tag: {suggestion.edit!r}"
-                    )
-                originality_tag = tag
-                continue
-
-            index = _resolve_index(sections, suggestion.target)
-            if index is None:
-                canonical = {
-                    "methodology": "method",
-                    "related_work": "related work",
-                }.get(suggestion.dimension)
-                if canonical is None or _normalise_title(suggestion.target) != canonical:
-                    raise RevisionError(
-                        f"suggestion targets unknown section: {suggestion.target!r}"
-                    )
-                section_id = _unique_slug(
-                    _slugify(suggestion.target),
-                    {section.id for section in sections},
-                )
-                sections.append(
-                    Section(section_id, suggestion.target, body=suggestion.edit)
-                )
-                continue
-
-            section = sections[index]
-            body = _append_body(section.body, suggestion.edit)
-            figure_refs = section.figure_refs
-            citation_refs = section.citation_refs
-            if suggestion.dimension == "evidence":
-                if not figure_refs:
-                    figure_refs = (
-                        *figure_refs,
-                        _next_ref(f"fig:{section.id}-", figure_refs),
-                    )
-                elif not citation_refs:
-                    citation_refs = (
-                        *citation_refs,
-                        _next_ref(f"cite:{section.id}-", citation_refs),
-                    )
-                else:
-                    figure_refs = (
-                        *figure_refs,
-                        _next_ref(f"fig:{section.id}-", figure_refs),
-                    )
-            sections[index] = replace(
-                section,
-                body=body,
-                figure_refs=figure_refs,
-                citation_refs=citation_refs,
-            )
+                originality_tag = _apply_novelty(suggestion)
+            else:
+                _apply_section_suggestion(sections, suggestion)
 
         return Paper(
             title=draft.title,
@@ -435,7 +496,7 @@ class TraceEvent:
     mean_score: float
     improvement: float | None
     suggestion_count: int
-    verdict: str
+    verdict: TraceVerdict
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "scores", MappingProxyType(dict(self.scores)))
@@ -447,7 +508,7 @@ class LoopResult:
 
     draft: Paper
     trace: tuple[TraceEvent, ...]
-    verdict: str
+    verdict: FinalVerdict
 
     def __post_init__(self) -> None:
         if not self.trace:
@@ -480,30 +541,37 @@ class CriticLoop:
     max_rounds: int = 5
 
     def __post_init__(self) -> None:
-        if (
-            isinstance(self.target_score, bool)
-            or not isinstance(self.target_score, (int, float))
-            or not math.isfinite(float(self.target_score))
-            or not 0.0 <= float(self.target_score) <= 10.0
-        ):
-            raise CriticLoopError("target_score must be a finite number in [0, 10]")
-        if (
-            isinstance(self.plateau_epsilon, bool)
-            or not isinstance(self.plateau_epsilon, (int, float))
-            or not math.isfinite(float(self.plateau_epsilon))
-            or not 0.0 <= float(self.plateau_epsilon) <= 10.0
-        ):
-            raise CriticLoopError(
-                "plateau_epsilon must be a finite number in [0, 10]"
-            )
+        target_score = _require_bounded_score(
+            self.target_score, "target_score", CriticLoopError
+        )
+        plateau_epsilon = _require_bounded_score(
+            self.plateau_epsilon, "plateau_epsilon", CriticLoopError
+        )
         if (
             isinstance(self.max_rounds, bool)
             or not isinstance(self.max_rounds, int)
             or self.max_rounds < 1
         ):
             raise CriticLoopError("max_rounds must be an integer >= 1")
-        object.__setattr__(self, "target_score", float(self.target_score))
-        object.__setattr__(self, "plateau_epsilon", float(self.plateau_epsilon))
+        object.__setattr__(self, "target_score", target_score)
+        object.__setattr__(self, "plateau_epsilon", plateau_epsilon)
+
+    def _stopping_verdict(
+        self,
+        scores: Mapping[str, float],
+        round_number: int,
+        plateau_streak: int,
+    ) -> FinalVerdict | None:
+        if all(
+            scores[dimension] >= self.target_score
+            for dimension in DIMENSIONS
+        ):
+            return "target"
+        if plateau_streak >= 2:
+            return "plateau"
+        if round_number >= self.max_rounds:
+            return "budget"
+        return None
 
     def run(self, draft: Paper) -> LoopResult:
         section_error = _section_id_error(draft.sections)
@@ -535,18 +603,14 @@ class CriticLoop:
                     else 0
                 )
 
-            if all(
-                critique.scores[dimension] >= self.target_score
-                for dimension in DIMENSIONS
-            ):
-                verdict = "target"
-            elif plateau_streak >= 2:
-                verdict = "plateau"
-            elif round_number >= self.max_rounds:
-                verdict = "budget"
-            else:
-                verdict = "continue"
-
+            final_verdict = self._stopping_verdict(
+                critique.scores,
+                round_number,
+                plateau_streak,
+            )
+            verdict: TraceVerdict = (
+                "continue" if final_verdict is None else final_verdict
+            )
             trace.append(
                 TraceEvent(
                     round=round_number,
@@ -557,11 +621,11 @@ class CriticLoop:
                     verdict=verdict,
                 )
             )
-            if verdict != "continue":
+            if final_verdict is not None:
                 return LoopResult(
                     draft=current,
                     trace=tuple(trace),
-                    verdict=verdict,
+                    verdict=final_verdict,
                 )
 
             current = self.reviser.revise(current, critique.suggestions)
@@ -618,39 +682,63 @@ def build_demo_paper() -> Paper:
     )
 
 
-def paper_to_dict(paper: Paper) -> dict[str, object]:
+class SectionDict(TypedDict):
+    body: str
+    citation_refs: list[str]
+    figure_refs: list[str]
+    id: str
+    title: str
+
+
+class PaperDict(TypedDict):
+    abstract: str
+    originality_tag: str
+    sections: list[SectionDict]
+    title: str
+
+
+class TraceEventDict(TypedDict):
+    improvement: float | None
+    mean_score: float
+    round: int
+    scores: dict[str, float]
+    suggestion_count: int
+    verdict: TraceVerdict
+
+
+def paper_to_dict(paper: Paper) -> PaperDict:
     """Serialize the paper contract without depending on dataclass internals."""
 
-    return {
-        "abstract": paper.abstract,
-        "originality_tag": paper.originality_tag,
-        "sections": [
-            {
-                "body": section.body,
-                "citation_refs": list(section.citation_refs),
-                "figure_refs": list(section.figure_refs),
-                "id": section.id,
-                "title": section.title,
-            }
+    return PaperDict(
+        abstract=paper.abstract,
+        originality_tag=paper.originality_tag,
+        sections=[
+            SectionDict(
+                body=section.body,
+                citation_refs=list(section.citation_refs),
+                figure_refs=list(section.figure_refs),
+                id=section.id,
+                title=section.title,
+            )
             for section in paper.sections
         ],
-        "title": paper.title,
-    }
+        title=paper.title,
+    )
 
 
-def trace_event_to_dict(event: TraceEvent) -> dict[str, object]:
+def trace_event_to_dict(event: TraceEvent) -> TraceEventDict:
     """Serialize one trace event with the five dimensions in canonical order."""
 
-    return {
-        "improvement": event.improvement,
-        "mean_score": event.mean_score,
-        "round": event.round,
-        "scores": {
+    return TraceEventDict(
+        improvement=event.improvement,
+        mean_score=event.mean_score,
+        round=event.round,
+        scores={
             dimension: event.scores[dimension] for dimension in DIMENSIONS
         },
-        "suggestion_count": event.suggestion_count,
-        "verdict": event.verdict,
-    }
+        suggestion_count=event.suggestion_count,
+        verdict=event.verdict,
+    )
 
 
 def write_json(path: Path, payload: Mapping[str, object]) -> None:
