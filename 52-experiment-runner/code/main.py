@@ -136,18 +136,18 @@ class ProcRssSampler:
 
     def read_mb(self, pid: int) -> float | None:
         try:
-            status = Path(f"/proc/{pid}/status").read_text(encoding="utf-8")
+            with open(f"/proc/{pid}/status", encoding="utf-8") as stream:
+                for line in stream:
+                    if line.startswith("VmRSS:"):
+                        fields = line.split()
+                        if len(fields) < 2:
+                            return None
+                        try:
+                            return float(fields[1]) / 1024.0
+                        except ValueError:
+                            return None
         except (OSError, UnicodeError):
             return None
-        for line in status.splitlines():
-            if line.startswith("VmRSS:"):
-                fields = line.split()
-                if len(fields) < 2:
-                    return None
-                try:
-                    return float(fields[1]) / 1024.0
-                except ValueError:
-                    return None
         return None
 
 
@@ -161,14 +161,45 @@ class _StreamCapture:
     ) -> None:
         self._max_chars = max_chars
         self._on_line = on_line
-        self._tail = ""
+        self._tail_parts: deque[str] = deque()
+        self._tail_len = 0
+        self._tail_cache: str | None = ""
+        self._tail_lock = threading.Lock()
         self._line_parts: list[str] = []
         self._line_len = 0
         self._line_oversized = False
 
     @property
     def text(self) -> str:
-        return self._tail
+        with self._tail_lock:
+            if self._tail_cache is None:
+                self._tail_cache = "".join(self._tail_parts)
+            return self._tail_cache
+
+    def _append_tail(self, chunk: str) -> None:
+        cap = self._max_chars
+        if cap == 0:
+            return
+        with self._tail_lock:
+            if len(chunk) >= cap:
+                self._tail_parts.clear()
+                self._tail_parts.append(chunk[-cap:])
+                self._tail_len = cap
+            else:
+                self._tail_parts.append(chunk)
+                self._tail_len += len(chunk)
+                excess = self._tail_len - cap
+                while excess > 0:
+                    first = self._tail_parts[0]
+                    if len(first) <= excess:
+                        self._tail_parts.popleft()
+                        self._tail_len -= len(first)
+                        excess -= len(first)
+                    else:
+                        self._tail_parts[0] = first[excess:]
+                        self._tail_len -= excess
+                        excess = 0
+            self._tail_cache = None
 
     def _reset_line(self) -> None:
         self._line_parts.clear()
@@ -199,7 +230,9 @@ class _StreamCapture:
     def feed(self, chunk: str) -> None:
         if not chunk:
             return
-        self._tail = (self._tail + chunk)[-self._max_chars:] if self._max_chars else ""
+        self._append_tail(chunk)
+        if self._on_line is None:
+            return
         start = 0
         while start < len(chunk):
             newline = chunk.find("\n", start)
@@ -211,6 +244,8 @@ class _StreamCapture:
             start = newline + 1
 
     def close(self) -> None:
+        if self._on_line is None:
+            return
         self._finish_line()
 
 
@@ -295,6 +330,8 @@ class _MetricsParser:
             stripped = line.strip()
             if not stripped:
                 return
+            if stripped[0] != "{" or stripped[-1] != "}":
+                return
             try:
                 value = json.loads(stripped, parse_constant=_reject_json_constant)
             except (ValueError, RecursionError):
@@ -303,7 +340,7 @@ class _MetricsParser:
                 return
             obj = cast(dict[str, JsonValue], value)
             size = len(stripped)
-            if all(key in obj for key in self._required):
+            if self._required.issubset(obj):
                 if self._metrics is not None:
                     self._intermediate.append(
                         (self._metrics_size, self._metrics_seq, self._metrics)
@@ -323,10 +360,10 @@ class _MetricsParser:
     def freeze(self) -> tuple[dict[str, JsonValue], list[dict[str, JsonValue]]]:
         with self._lock:
             self._frozen = True
-            intermediate = [dict(entry[2]) for entry in self._intermediate]
+            intermediate = [entry[2] for entry in self._intermediate]
             if self._metrics is None:
                 return {}, intermediate
-            return dict(self._metrics), intermediate
+            return self._metrics, intermediate
 
 
 class ExperimentRunner:
@@ -363,8 +400,7 @@ class ExperimentRunner:
         self._sleep = sleep
 
     def run(self, spec: ExperimentSpec) -> ExperimentResult:
-        config = copy.deepcopy(spec.config)
-        config["__seed"] = spec.seed
+        config: dict[str, JsonValue] = {**spec.config, "__seed": spec.seed}
 
         with tempfile.TemporaryDirectory(prefix="experiment_runner_") as tmp:
             config_path = Path(tmp) / "config.json"
@@ -487,8 +523,9 @@ class ExperimentRunner:
                 exit_code = self._terminate_process(proc)
             else:
                 self._kill_process_group(proc)
+            join_deadline = time.monotonic() + _JOIN_TIMEOUT_S
             for thread, _ in started:
-                thread.join(timeout=_JOIN_TIMEOUT_S)
+                thread.join(timeout=max(0.0, join_deadline - time.monotonic()))
             for thread, stream in threaded_streams:
                 if all(thread is not running for running, _ in started):
                     self._close_pipe(stream)
@@ -585,8 +622,7 @@ def ablate(
         if spec_id in seen_ids:
             raise ValueError(f"ablation produces duplicate spec_id: {spec_id!r}")
         seen_ids.add(spec_id)
-        config = copy.deepcopy(base.config)
-        config[knob] = copy.deepcopy(value)
+        config = {**base.config, knob: value}
         specs.append(
             replace(
                 base,

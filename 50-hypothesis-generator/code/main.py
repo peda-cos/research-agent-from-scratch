@@ -13,8 +13,10 @@ import bisect
 import hashlib
 import math
 import re
+from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Protocol
 
 
@@ -101,9 +103,11 @@ def _collect_tags(response: object) -> dict[str, str]:
 
 def _split_variables(raw: str) -> list[str]:
     variables: list[str] = []
+    seen: set[str] = set()
     for raw_variable in _VARIABLE_SPLIT_RE.split(raw):
         variable = raw_variable.strip()
-        if variable and variable not in variables:
+        if variable and variable not in seen:
+            seen.add(variable)
             variables.append(variable)
     return variables
 
@@ -125,7 +129,7 @@ def parse_response(response: str) -> ParsedDraft:
 
     if not claim:
         raise HypothesisParseError("missing or empty CLAIM tag")
-    if not tokenize(claim):
+    if _TOKEN_RE.search(claim) is None:
         raise HypothesisParseError("CLAIM contains no tokens")
     if not variables_raw:
         raise HypothesisParseError("missing or empty VARIABLES tag")
@@ -158,17 +162,49 @@ def embed(text: str, dimensions: int = 256) -> tuple[float, ...]:
     """
 
     dimensions = _require_positive_int(dimensions, "dimensions")
+    return _embed_cached(text, dimensions)
+
+
+@lru_cache(maxsize=8192)
+def _token_bucket(token: str, dimensions: int) -> int:
+    digest = hashlib.blake2b(token.encode("utf-8"), digest_size=8).digest()
+    return int.from_bytes(digest, "big") % dimensions
+
+
+@lru_cache(maxsize=512)
+def _embed_cached(text: str, dimensions: int) -> tuple[float, ...]:
+    counts = Counter(tokenize(text))
+    if not counts:
+        return (0.0,) * dimensions
 
     vector = [0.0] * dimensions
-    for token in tokenize(text):
-        digest = hashlib.blake2b(token.encode("utf-8"), digest_size=8).digest()
-        index = int.from_bytes(digest, "big") % dimensions
-        vector[index] += 1.0
+    for token, count in counts.items():
+        vector[_token_bucket(token, dimensions)] += count
 
-    norm = math.sqrt(math.fsum(value * value for value in vector))
+    norm = math.sqrt(math.fsum(value * value for value in vector if value))
     if norm == 0.0:
         return tuple(vector)
-    return tuple(value / norm for value in vector)
+    normalized = [0.0] * dimensions
+    for index, value in enumerate(vector):
+        if value:
+            normalized[index] = value / norm
+    return tuple(normalized)
+
+
+def _cosine_distance_with_norms(
+    left: Sequence[float],
+    right: Sequence[float],
+    left_norm: float,
+    right_norm: float,
+) -> float:
+    if len(left) != len(right):
+        raise ValueError("vectors must have the same length")
+    dot = math.fsum(a * b for a, b in zip(left, right))
+    if left_norm == 0.0 or right_norm == 0.0:
+        return 1.0
+    similarity = dot / (left_norm * right_norm)
+    similarity = max(-1.0, min(1.0, similarity))
+    return max(0.0, min(1.0, 1.0 - similarity))
 
 
 def cosine_distance(left: Sequence[float], right: Sequence[float]) -> float:
@@ -177,15 +213,9 @@ def cosine_distance(left: Sequence[float], right: Sequence[float]) -> float:
     if len(left) != len(right):
         raise ValueError("vectors must have the same length")
 
-    dot = math.fsum(a * b for a, b in zip(left, right))
     left_norm = math.sqrt(math.fsum(value * value for value in left))
     right_norm = math.sqrt(math.fsum(value * value for value in right))
-    if left_norm == 0.0 or right_norm == 0.0:
-        return 1.0
-
-    similarity = dot / (left_norm * right_norm)
-    similarity = max(-1.0, min(1.0, similarity))
-    return max(0.0, min(1.0, 1.0 - similarity))
+    return _cosine_distance_with_norms(left, right, left_norm, right_norm)
 
 
 def nearest_novelty(
@@ -515,7 +545,9 @@ class HypothesisGenerator:
             raise ValueError("seed_prompt must not be empty")
 
         temperatures = self.config.schedule()
-        survivors: list[tuple[Hypothesis, tuple[float, ...]]] = []
+        survivors: list[Hypothesis] = []
+        prior_embeddings: list[tuple[float, ...]] = []
+        prior_norms: list[float] = []
         parse_failures = 0
         parsed = 0
         duplicates_rejected = 0
@@ -530,10 +562,23 @@ class HypothesisGenerator:
 
             parsed += 1
             embedding = embed(draft.text, self.config.embedding_dimensions)
-            novelty = nearest_novelty(
-                embedding,
-                [prior_embedding for _, prior_embedding in survivors],
+            embedding_norm = math.sqrt(
+                math.fsum(value * value for value in embedding)
             )
+            if prior_embeddings:
+                novelty = min(
+                    _cosine_distance_with_norms(
+                        embedding,
+                        prior_embedding,
+                        embedding_norm,
+                        prior_norm,
+                    )
+                    for prior_embedding, prior_norm in zip(
+                        prior_embeddings, prior_norms
+                    )
+                )
+            else:
+                novelty = 1.0
             if not passes_novelty(novelty, self.config.novelty_threshold):
                 duplicates_rejected += 1
                 continue
@@ -545,9 +590,11 @@ class HypothesisGenerator:
                 temperature,
                 len(survivors) + 1,
             )
-            survivors.append((hypothesis, embedding))
+            survivors.append(hypothesis)
+            prior_embeddings.append(embedding)
+            prior_norms.append(embedding_norm)
 
-        queue = sort_queue(hypothesis for hypothesis, _ in survivors)
+        queue = sort_queue(survivors)
         self.last_report = GenerationReport(
             seed_prompt=seed_prompt,
             seed=self.seed,

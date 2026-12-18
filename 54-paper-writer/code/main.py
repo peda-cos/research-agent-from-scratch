@@ -155,16 +155,18 @@ _BIBTEX_ESCAPES = {
     "{": r"\textbraceleft{}",
     "}": r"\textbraceright{}",
 }
+_LATEX_TRANSLATION = str.maketrans(_LATEX_ESCAPES)
+_BIBTEX_TRANSLATION = str.maketrans(_BIBTEX_ESCAPES)
 
 
 def escape_latex(text: str) -> str:
     """Escape every LaTeX-special character in one pass."""
 
-    return "".join(_LATEX_ESCAPES.get(character, character) for character in text)
+    return text.translate(_LATEX_TRANSLATION)
 
 
 def _escape_bibtex(text: str) -> str:
-    return "".join(_BIBTEX_ESCAPES.get(character, character) for character in text)
+    return text.translate(_BIBTEX_TRANSLATION)
 
 
 def _validate_identifier(identifier: str, seen: set[str], kind: str) -> None:
@@ -270,7 +272,8 @@ def _validate_section_references(
     paper: Paper,
     figure_ids: set[str],
     cited_keys: set[str],
-) -> None:
+) -> tuple[str, ...]:
+    rendered: list[str] = []
     for section in paper.sections:
         for key in section.cites:
             if key.casefold() not in cited_keys:
@@ -283,17 +286,22 @@ def _validate_section_references(
                     f"section '{section.id}' references undeclared figure "
                     f"'{figure_id}'"
                 )
-        _render_body(section.body, section)
+        rendered.append(_render_body(section.body, section))
+    return tuple(rendered)
+
+
+def _validate_paper_and_render_bodies(paper: Paper) -> tuple[str, ...]:
+    _validate_front_matter(paper)
+    _validate_sections(paper)
+    figure_ids = _validate_figures(paper)
+    cited_keys = _validate_bibliography(paper)
+    return _validate_section_references(paper, figure_ids, cited_keys)
 
 
 def validate_paper(paper: Paper) -> None:
     """Check every structural contract before any file is written."""
 
-    _validate_front_matter(paper)
-    _validate_sections(paper)
-    figure_ids = _validate_figures(paper)
-    cited_keys = _validate_bibliography(paper)
-    _validate_section_references(paper, figure_ids, cited_keys)
+    _validate_paper_and_render_bodies(paper)
 
 
 def _render_body(body: str, section: Section) -> str:
@@ -393,6 +401,7 @@ def _figures_from_manifest(
             f"experiment manifest '{manifest_path}' must contain a "
             "non-empty 'name' string"
         )
+    experiment_slug = _slug(name, "experiment")
     artifacts = root.get("artifacts")
     if not isinstance(artifacts, list):
         raise PaperValidationError(
@@ -454,7 +463,7 @@ def _figures_from_manifest(
         counter += 1
         figures.append(
             Figure(
-                id=f"{_slug(name, 'experiment')}-{counter}",
+                id=f"{experiment_slug}-{counter}",
                 path=source,
                 caption=caption.strip(),
             )
@@ -496,30 +505,45 @@ def render_latex(paper: Paper) -> str:
     section are emitted after the last section in declaration order.
     """
 
-    validate_paper(paper)
+    rendered_bodies = _validate_paper_and_render_bodies(paper)
+    return _render_latex_validated(paper, rendered_bodies)
 
+
+def _render_latex_validated(
+    paper: Paper, rendered_bodies: tuple[str, ...]
+) -> str:
     first_reference: dict[str, int] = {}
     for index, section in enumerate(paper.sections):
         for figure_id in section.figures:
             first_reference.setdefault(figure_id, index)
 
+    figures_by_index: dict[int, list[Figure]] = {}
+    unreferenced: list[Figure] = []
+    for figure in paper.figures:
+        reference_index = first_reference.get(figure.id)
+        if reference_index is None:
+            unreferenced.append(figure)
+        else:
+            figures_by_index.setdefault(reference_index, []).append(figure)
+
     section_blocks: list[str] = []
-    for index, section in enumerate(paper.sections):
+    for index, (section, body) in enumerate(
+        zip(paper.sections, rendered_bodies)
+    ):
         chunks = [
             f"\\section{{{escape_latex(section.title)}}}\n"
             f"\\label{{sec:{section.id}}}"
         ]
-        body = _render_body(section.body, section)
         if body.strip():
             chunks.append(body)
-        for figure in paper.figures:
-            if first_reference.get(figure.id) == index:
+        section_figures = figures_by_index.get(index)
+        if section_figures is not None:
+            for figure in section_figures:
                 chunks.append(_render_figure(figure))
         section_blocks.append("\n\n".join(chunks))
 
-    for figure in paper.figures:
-        if figure.id not in first_reference:
-            section_blocks.append(_render_figure(figure))
+    for figure in unreferenced:
+        section_blocks.append(_render_figure(figure))
 
     preamble = "\n".join(
         (
@@ -624,20 +648,23 @@ def _cited_keys(paper: Paper) -> set[str]:
 
 def _build_manifest(paper: Paper) -> PaperManifest:
     citations = sorted(_cited_keys(paper))
+    referenced_by: dict[str, list[str]] = {}
+    for section in paper.sections:
+        seen_figures: set[str] = set()
+        for figure_id in section.figures:
+            if figure_id in seen_figures:
+                continue
+            seen_figures.add(figure_id)
+            referenced_by.setdefault(figure_id, []).append(section.id)
     figures: list[ManifestFigure] = []
     for figure in paper.figures:
-        referenced_by = [
-            section.id
-            for section in paper.sections
-            if figure.id in section.figures
-        ]
         figures.append(
             ManifestFigure(
                 caption=figure.caption,
                 id=figure.id,
                 label=figure.label,
                 path=figure.path.as_posix(),
-                referenced_by=referenced_by,
+                referenced_by=referenced_by.get(figure.id, []),
             )
         )
     sections: list[ManifestSection] = [
@@ -663,6 +690,7 @@ def _build_manifest(paper: Paper) -> PaperManifest:
 class _PreparedPaper:
     paper: Paper
     copies: tuple[tuple[Path, Path], ...]
+    rendered_bodies: tuple[str, ...]
 
 
 class PaperWriter:
@@ -677,7 +705,7 @@ class PaperWriter:
         output = Path(output_dir)
         _check_output_dir(output)
         prepared = self._prepare_paper(paper)
-        tex = render_latex(prepared.paper)
+        tex = _render_latex_validated(prepared.paper, prepared.rendered_bodies)
         bibliography = _render_bibliography(prepared.paper)
         manifest = _build_manifest(prepared.paper)
         self._commit(output, tex, bibliography, manifest, prepared.copies)
@@ -719,13 +747,17 @@ class PaperWriter:
         return tuple(figures), tuple(copies)
 
     def _prepare_paper(self, paper: Paper) -> _PreparedPaper:
-        validate_paper(paper)
+        rendered_bodies = list(_validate_paper_and_render_bodies(paper))
         prepared = self._fill_empty_sections(paper)
-        validate_paper(prepared)
+        for index, original in enumerate(paper.sections):
+            if not original.body.strip():
+                section = prepared.sections[index]
+                rendered_bodies[index] = _render_body(section.body, section)
         figures, copies = self._plan_figure_copies(prepared)
         return _PreparedPaper(
             replace(prepared, figures=figures),
             copies,
+            tuple(rendered_bodies),
         )
 
     @staticmethod

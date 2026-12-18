@@ -717,7 +717,7 @@ def _optional_text(record: Mapping[str, object], field: str, paper_id: str) -> s
         return None
     if not isinstance(value, str):
         raise ValueError(f"record {paper_id!r}: {field} must be a string")
-    return value if value.strip() else None
+    return value if value and not value.isspace() else None
 
 
 def _first_text(
@@ -810,7 +810,7 @@ def load_corpus(arxiv_client: CorpusClient, s2_client: CorpusClient) -> list[Pap
     s2_records = _records_by_id(s2_client.fetch_records())
 
     papers: list[Paper] = []
-    for paper_id in sorted(set(arxiv_records) | set(s2_records)):
+    for paper_id in sorted(arxiv_records.keys() | s2_records.keys()):
         arxiv_record = arxiv_records.get(paper_id)
         s2_record = s2_records.get(paper_id)
         papers.append(
@@ -884,24 +884,38 @@ class BM25Index:
         self.avgdl = (
             math.fsum(self.doc_lengths.values()) / self.n_docs if self.n_docs else 0.0
         )
+        # Derived tables assume this build-once index is not mutated after init.
+        self._idf: dict[str, float] = {
+            term: math.log((self.n_docs - df + 0.5) / (df + 0.5) + 1.0)
+            for term, df in self.doc_freq.items()
+        }
+        self._length_factor: dict[str, float] = (
+            {
+                paper_id: 1.0 - self.b + self.b * doc_length / self.avgdl
+                for paper_id, doc_length in self.doc_lengths.items()
+            }
+            if self.avgdl > 0.0
+            else {}
+        )
 
     def search(self, query: str) -> list[tuple[str, float]]:
         if self.n_docs == 0 or self.avgdl == 0.0:
             return []
 
         query_terms = list(dict.fromkeys(tokenize(query)))
+        k1 = self.k1
+        k1_plus_1 = k1 + 1.0
+        idf_by_term = self._idf
+        length_factor = self._length_factor
+        postings = self.postings
         scores: dict[str, float] = {}
         for term in query_terms:
-            df = self.doc_freq.get(term, 0)
-            if df == 0:
+            idf = idf_by_term.get(term)
+            if idf is None:
                 continue
-            idf = math.log((self.n_docs - df + 0.5) / (df + 0.5) + 1.0)
-            for paper_id, term_count in self.postings[term]:
-                doc_length = self.doc_lengths[paper_id]
-                denominator = term_count + self.k1 * (
-                    1.0 - self.b + self.b * doc_length / self.avgdl
-                )
-                tf_norm = term_count * (self.k1 + 1.0) / denominator
+            for paper_id, term_count in postings[term]:
+                denominator = term_count + k1 * length_factor[paper_id]
+                tf_norm = term_count * k1_plus_1 / denominator
                 scores[paper_id] = scores.get(paper_id, 0.0) + idf * tf_norm
 
         return sorted(scores.items(), key=lambda item: (-item[1], item[0]))
@@ -943,8 +957,11 @@ class CitationGraph:
         for hop in range(1, max_hops + 1):
             next_frontier: set[str] = set()
             for paper_id in frontier:
-                neighbors = self._forward[paper_id] | self._backward[paper_id]
-                for neighbor in sorted(neighbors):
+                for neighbor in self._forward[paper_id]:
+                    if neighbor not in distances:
+                        distances[neighbor] = hop
+                        next_frontier.add(neighbor)
+                for neighbor in self._backward[paper_id]:
                     if neighbor not in distances:
                         distances[neighbor] = hop
                         next_frontier.add(neighbor)
@@ -1040,6 +1057,7 @@ class RetrievalClient:
         self._graph = CitationGraph(self.papers)
         self._min_year = min((paper.year for paper in self.papers), default=0)
         self._max_year = max((paper.year for paper in self.papers), default=0)
+        self._year_span = self._max_year - self._min_year
 
     @property
     def year_range(self) -> tuple[int, int]:
@@ -1057,15 +1075,14 @@ class RetrievalClient:
         max_bm25: float,
     ) -> ScoredPaper:
         paper = self._by_id[paper_id]
-        year_span = self._max_year - self._min_year
         bm25_score = lexical_scores.get(paper_id, 0.0)
         graph_distance = 0 if paper_id in lexical_scores else distances[paper_id]
         graph_score = GRAPH_SCORES[graph_distance]
         bm25_score_norm = bm25_score / max_bm25
         recency_score = (
             0.0
-            if year_span == 0
-            else (paper.year - self._min_year) / year_span
+            if self._year_span == 0
+            else (paper.year - self._min_year) / self._year_span
         )
         final_score = (
             self.config.w_bm25 * bm25_score_norm
@@ -1110,15 +1127,18 @@ class RetrievalClient:
             return self._build_result(query, [], started)
 
         lexical_scores = dict(lexical)
-        seeds = [paper_id for paper_id, _ in lexical[: self.config.seed_k]]
-        distances = self._graph.expand(seeds, self.config.max_hops)
+        if self.config.max_hops == 0:
+            distances: dict[str, int] = {}
+        else:
+            seeds = [paper_id for paper_id, _ in lexical[: self.config.seed_k]]
+            distances = self._graph.expand(seeds, self.config.max_hops)
 
         merged_ids = set(lexical_scores)
         for paper_id, distance in distances.items():
             if 1 <= distance <= self.config.max_hops:
                 merged_ids.add(paper_id)
 
-        max_bm25 = max(lexical_scores.values())
+        max_bm25 = lexical[0][1]
         hits = [
             self._build_hit(paper_id, lexical_scores, distances, max_bm25)
             for paper_id in merged_ids

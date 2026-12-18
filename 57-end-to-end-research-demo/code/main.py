@@ -662,9 +662,11 @@ def _upgrade_sections(
     first_section_for_key: dict[str, str] = {}
     for index, section in enumerate(sections):
         keys: list[str] = []
+        seen: set[str] = set()
         for citation_ref in section.citation_refs:
             key = _bib_key(citation_ref)
-            if key not in keys:
+            if key not in seen:
+                seen.add(key)
                 keys.append(key)
             first_section_for_key.setdefault(key, section.id)
         markers = [f"[[cite:{key}]]" for key in keys]
@@ -774,35 +776,48 @@ def _render_reward_chart(
         raise DemoError("chart requires at least one trigger")
 
     width, height = 480, 240
-    pixels = bytearray(b"\xff" * (width * height * 3))
-    grid = (232, 232, 232)
-    axis = (30, 30, 30)
-    threshold_color = (200, 60, 60)
-    selected_color = (31, 79, 140)
-    other_color = (150, 156, 164)
+    stride = 1 + width * 3
+    raw = bytearray(height * stride)
+    white_row = b"\xff" * (width * 3)
+    for y in range(height):
+        row_start = y * stride
+        raw[row_start + 1 : row_start + stride] = white_row
 
-    def put_pixel(x: int, y: int, color: tuple[int, int, int]) -> None:
+    grid = bytes((232, 232, 232))
+    axis = bytes((30, 30, 30))
+    threshold_color = bytes((200, 60, 60))
+    selected_color = bytes((31, 79, 140))
+    other_color = bytes((150, 156, 164))
+
+    def put_pixel(x: int, y: int, color: bytes) -> None:
         if 0 <= x < width and 0 <= y < height:
-            offset = (y * width + x) * 3
-            pixels[offset : offset + 3] = bytes(color)
+            offset = y * stride + 1 + x * 3
+            raw[offset : offset + 3] = color
 
     def fill_rect(
-        x0: int, y0: int, x1: int, y1: int, color: tuple[int, int, int]
+        x0: int, y0: int, x1: int, y1: int, color: bytes
     ) -> None:
-        for y in range(max(0, y0), min(height, y1)):
-            for x in range(max(0, x0), min(width, x1)):
-                put_pixel(x, y, color)
+        clipped_x0 = max(0, x0)
+        clipped_y0 = max(0, y0)
+        clipped_x1 = min(width, x1)
+        clipped_y1 = min(height, y1)
+        if clipped_x1 <= clipped_x0 or clipped_y1 <= clipped_y0:
+            return
+        span = color * (clipped_x1 - clipped_x0)
+        span_len = len(span)
+        start_x = clipped_x0 * 3
+        for y in range(clipped_y0, clipped_y1):
+            start = y * stride + 1 + start_x
+            raw[start : start + span_len] = span
 
     left, right, bottom, top = 50, 430, 210, 30
     plot_height = bottom - top
     for value in (0.0, 0.25, 0.5, 0.75, 1.0):
         y = bottom - int(value * plot_height)
-        for x in range(left, right + 1):
-            put_pixel(x, y, grid if value not in (0.0, 1.0) else axis)
-    for y in range(top, bottom + 1):
-        put_pixel(left, y, axis)
-    for x in range(left, right + 1):
-        put_pixel(x, bottom, axis)
+        color = grid if value not in (0.0, 1.0) else axis
+        fill_rect(left, y, right + 1, y + 1, color)
+    fill_rect(left, top, left + 1, bottom + 1, axis)
+    fill_rect(left, bottom, right + 1, bottom + 1, axis)
 
     threshold_y = bottom - int(DEFAULT_PAPER_THRESHOLD * plot_height)
     for x in range(left, right + 1):
@@ -817,17 +832,13 @@ def _render_reward_chart(
         color = selected_color if trigger.branch == selected_branch else other_color
         fill_rect(x0, bar_top, x0 + bar_width, bottom, color)
 
-    raw = bytearray()
-    for y in range(height):
-        raw.append(0)
-        raw.extend(pixels[y * width * 3 : (y + 1) * width * 3])
     return (
         b"\x89PNG\r\n\x1a\n"
         + _png_chunk(
             b"IHDR",
             struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0),
         )
-        + _png_chunk(b"IDAT", zlib.compress(bytes(raw), 9))
+        + _png_chunk(b"IDAT", zlib.compress(raw, 9))
         + _png_chunk(b"IEND", b"")
     )
 
@@ -860,17 +871,18 @@ def _read_json_object(path: Path) -> dict[str, object]:
     return cast(dict[str, object], dict(value))
 
 
-def report_digest(report: DemoReport) -> dict[str, object]:
-    """Return the stable projection used to prove determinism.
-
-    Wall-clock elapsed time and scheduler event interleaving are runtime
-    metadata. Decisions, branch statistics, critic trace, and paper output
-    are deterministic.
-    """
-
-    scheduler = cast(dict[str, object], report_to_dict(report.scheduler_report))
-    scheduler.pop("elapsed_s", None)
-    scheduler.pop("trace", None)
+def _digest_from_payload(
+    report: DemoReport, payload: Mapping[str, object]
+) -> dict[str, object]:
+    scheduler_payload = cast(
+        Mapping[str, object],
+        payload["scheduler_report"],
+    )
+    scheduler: dict[str, object] = {
+        key: value
+        for key, value in scheduler_payload.items()
+        if key not in {"elapsed_s", "trace"}
+    }
 
     branches = cast(list[dict[str, object]], scheduler.get("branches", []))
     trigger_rows = cast(
@@ -896,13 +908,24 @@ def report_digest(report: DemoReport) -> dict[str, object]:
         {
             "best_branch": report.best_branch,
             "best_reward": round(float(report.best_reward), 6),
-            "critic_result": _critic_payload(report.critic_result),
+            "critic_result": payload["critic_result"],
             "dispatched": sorted(dispatched),
             "event_kinds": dict(sorted(event_kinds.items())),
             "paper_manifest": dict(report.paper_manifest),
         }
     )
     return digest
+
+
+def report_digest(report: DemoReport) -> dict[str, object]:
+    """Return the stable projection used to prove determinism.
+
+    Wall-clock elapsed time and scheduler event interleaving are runtime
+    metadata. Decisions, branch statistics, critic trace, and paper output
+    are deterministic.
+    """
+
+    return _digest_from_payload(report, report.to_dict())
 
 
 _DEMO_OUTPUT_ENTRIES = frozenset(
@@ -1160,8 +1183,12 @@ def _write_demo_stage(
         paper_manifest=manifest,
         stop_reason=scheduler_report.stop_reason,
     )
-    write_json(stage / "demo-report.json", demo_report.to_dict())
-    write_json(stage / "demo-digest.json", report_digest(demo_report))
+    report_payload = demo_report.to_dict()
+    write_json(stage / "demo-report.json", report_payload)
+    write_json(
+        stage / "demo-digest.json",
+        _digest_from_payload(demo_report, report_payload),
+    )
     return demo_report
 
 

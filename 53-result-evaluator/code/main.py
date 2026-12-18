@@ -253,7 +253,7 @@ def paired_t_test(
         return None, None
 
     first = diffs[0]
-    if all(diff == first for diff in diffs[1:]):
+    if diffs.count(first) == n:
         if first == 0.0:
             return 0.0, 1.0
         return math.copysign(math.inf, first), 0.0
@@ -498,11 +498,13 @@ class Evaluator:
         if not candidate_by_seed and not baseline_by_seed:
             raise PairingError("no paired runs: both result lists are empty")
 
-        candidate_seeds = set(candidate_by_seed)
-        baseline_seeds = set(baseline_by_seed)
-        if candidate_seeds != baseline_seeds:
-            candidate_only = sorted(candidate_seeds - baseline_seeds)
-            baseline_only = sorted(baseline_seeds - candidate_seeds)
+        if candidate_by_seed.keys() != baseline_by_seed.keys():
+            candidate_only = sorted(
+                set(candidate_by_seed) - set(baseline_by_seed)
+            )
+            baseline_only = sorted(
+                set(baseline_by_seed) - set(candidate_by_seed)
+            )
             raise PairingError(
                 f"seed sets differ: candidate-only {candidate_only}, "
                 f"baseline-only {baseline_only}"
@@ -543,31 +545,34 @@ class Evaluator:
     ) -> tuple[list[float], list[float]]:
         candidate_values: list[float] = []
         baseline_values: list[float] = []
+        metric_name = metric_spec.name
+        is_log = metric_spec.scale == LOG
+        read_metric = Evaluator._read_metric
 
         for seed, candidate, baseline in pairs:
-            candidate_value = Evaluator._read_metric(
+            candidate_value = read_metric(
                 candidate,
-                metric_spec.name,
+                metric_name,
                 seed,
                 "candidate",
             )
-            baseline_value = Evaluator._read_metric(
+            baseline_value = read_metric(
                 baseline,
-                metric_spec.name,
+                metric_name,
                 seed,
                 "baseline",
             )
 
-            if metric_spec.scale == LOG:
+            if is_log:
                 if candidate_value <= 0.0:
                     raise _InvalidMetric(
                         f"candidate run {candidate.spec_id!r} seed {seed} has a "
-                        f"non-positive {metric_spec.name!r} value for log scale"
+                        f"non-positive {metric_name!r} value for log scale"
                     )
                 if baseline_value <= 0.0:
                     raise _InvalidMetric(
                         f"baseline run {baseline.spec_id!r} seed {seed} has a "
-                        f"non-positive {metric_spec.name!r} value for log scale"
+                        f"non-positive {metric_name!r} value for log scale"
                     )
                 candidate_value = math.log(candidate_value)
                 baseline_value = math.log(baseline_value)
@@ -585,13 +590,13 @@ class Evaluator:
         role: str,
     ) -> float:
         metrics = result.metrics
-        if metric_name not in metrics:
+        try:
+            raw_value = metrics[metric_name]
+        except KeyError:
             raise _InvalidMetric(
                 f"{role} run {result.spec_id!r} seed {seed} has no "
                 f"{metric_name!r} metric"
-            )
-
-        raw_value = metrics[metric_name]
+            ) from None
         if isinstance(raw_value, bool) or not isinstance(raw_value, Real):
             raise _InvalidMetric(
                 f"{role} run {result.spec_id!r} seed {seed} has a non-numeric "

@@ -367,6 +367,12 @@ class _RunState:
     event_sequence: int = 0
     follow_ups: int = 0
     stop_reason: StopReason | None = None
+    _scores: dict[str, float] | None = None
+
+    def scores(self) -> dict[str, float]:
+        if self._scores is None:
+            self._scores = self.scheduler._current_scores()
+        return self._scores
 
     def emit(
         self,
@@ -383,7 +389,7 @@ class _RunState:
                 branch=branch,
                 hypothesis_id=hypothesis_id,
                 occupancy=len(self.tasks),
-                scores=self.scheduler._current_scores(),
+                scores=self.scores(),
                 detail=detail,
             )
         )
@@ -418,6 +424,7 @@ class _RunState:
         self.completed += 1
         stats = scheduler._stats[result.branch].with_reward(result.reward)
         scheduler._stats[result.branch] = stats
+        self._scores = None
         detail: dict[str, object] = {
             "reward": result.reward,
             "runs": stats.runs,
@@ -499,7 +506,7 @@ class _RunState:
         stop_reason: StopReason = (
             "queue_empty" if self.stop_reason is None else self.stop_reason
         )
-        scores = scheduler._current_scores()
+        scores = self.scores()
         branches: dict[str, BranchReport] = {}
         for branch_name in scheduler._branch_order:
             stats = scheduler._stats[branch_name]
@@ -665,7 +672,7 @@ class IterationScheduler:
                         if state.stop_reason is None:
                             state.stop_reason = "max_seconds"
                         break
-                    choice = self._pick(state.in_flight)
+                    choice = self._pick(state.in_flight, state.scores())
                     if choice is None:
                         break
                     state.dispatch(*choice)
@@ -712,29 +719,41 @@ class IterationScheduler:
         return state.finish(elapsed_s)
 
     def _pick(
-        self, in_flight: Mapping[str, int]
+        self,
+        in_flight: Mapping[str, int],
+        scores: Mapping[str, float],
     ) -> tuple[str, Hypothesis, float] | None:
-        scores = self._current_scores()
-        candidates = [
-            (branch, scores[branch])
-            for branch in self._branch_order
-            if self._queues.get(branch) and branch not in self._pruned
-        ]
-        if not candidates:
+        best_branch: str | None = None
+        best_score = 0.0
+        best_idle_branch: str | None = None
+        best_idle_score = 0.0
+        for branch in self._branch_order:
+            if not self._queues.get(branch) or branch in self._pruned:
+                continue
+            score = scores[branch]
+            if best_branch is None or score > best_score:
+                best_branch = branch
+                best_score = score
+            if in_flight.get(branch, 0) == 0 and (
+                best_idle_branch is None or score > best_idle_score
+            ):
+                best_idle_branch = branch
+                best_idle_score = score
+
+        if best_branch is None:
             return None
+        if best_idle_branch is not None:
+            selected_branch = best_idle_branch
+            selected_score = best_idle_score
+        else:
+            selected_branch = best_branch
+            selected_score = best_score
 
-        idle = [item for item in candidates if in_flight.get(item[0], 0) == 0]
-        pool = idle if idle else candidates
-        best_branch, best_score = pool[0]
-        for branch, score in pool[1:]:
-            if score > best_score:
-                best_branch, best_score = branch, score
-
-        queue = self._queues.get(best_branch)
+        queue = self._queues.get(selected_branch)
         if not queue:
-            raise SchedulerError(f"selected branch has no queued hypothesis: {best_branch}")
+            raise SchedulerError(f"selected branch has no queued hypothesis: {selected_branch}")
         hypothesis = queue.popleft()
-        return best_branch, hypothesis, best_score
+        return selected_branch, hypothesis, selected_score
 
     def _validate_result(self, result: object, hypothesis: Hypothesis) -> Result:
         if not isinstance(result, Result):
@@ -750,7 +769,7 @@ class IterationScheduler:
 
     def _validated_follow_ups(
         self, result: Result, produced: Sequence[Hypothesis]
-    ) -> tuple[Hypothesis, ...]:
+    ) -> list[Hypothesis]:
         try:
             candidates = list(produced)
         except TypeError as exc:
@@ -767,7 +786,7 @@ class IterationScheduler:
             if hypothesis.id in self._seen_ids or hypothesis.id in batch_ids:
                 raise SchedulerError(f"expander reused hypothesis id: {hypothesis.id}")
             batch_ids.add(hypothesis.id)
-        return tuple(candidates)
+        return candidates
 
 
 def make_deterministic_runner(
@@ -1030,18 +1049,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         "delay_ms": delay_ms,
         "initial_hypotheses": scheduler.initial_hypotheses,
     }
+    report_payload = report_to_dict(report)
     write_json(
         output / "trace.json",
         {
             "config": config,
-            "events": [trace_event_to_dict(event) for event in report.events],
-            "paper_triggers": [
-                paper_trigger_to_dict(trigger)
-                for trigger in report.paper_triggers
-            ],
+            "events": report_payload["trace"],
+            "paper_triggers": report_payload["paper_triggers"],
         },
     )
-    write_json(output / "report.json", report_to_dict(report))
+    write_json(output / "report.json", report_payload)
     print(_format_report(report))
     return 0
 

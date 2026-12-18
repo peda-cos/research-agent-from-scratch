@@ -14,7 +14,7 @@ import math
 import os
 import re
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
@@ -36,6 +36,7 @@ DIMENSIONS: tuple[Dimension, ...] = get_args(Dimension)
 FINAL_VERDICTS: tuple[FinalVerdict, ...] = get_args(FinalVerdict)
 TRACE_VERDICTS: tuple[TraceVerdict, ...] = get_args(TraceVerdict)
 ORIGINALITY_TAGS: tuple[OriginalityTag, ...] = get_args(OriginalityTag)
+_WORD_COUNT_RE = re.compile(r"\b\w+\b")
 
 
 class CritiqueError(ValueError):
@@ -55,14 +56,12 @@ def _require_bounded_score(
     label: str,
     error_type: type[ValueError],
 ) -> float:
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, (int, float))
-        or not math.isfinite(float(value))
-        or not 0.0 <= float(value) <= 10.0
-    ):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise error_type(f"{label} must be a finite number in [0, 10]")
-    return float(value)
+    number = float(value)
+    if not math.isfinite(number) or not 0.0 <= number <= 10.0:
+        raise error_type(f"{label} must be a finite number in [0, 10]")
+    return number
 
 
 @dataclass(frozen=True, slots=True)
@@ -180,7 +179,7 @@ EVIDENCE_EDIT = (
 
 
 def _word_count(text: str) -> int:
-    return len(re.findall(r"\b\w+\b", text))
+    return len(_WORD_COUNT_RE.findall(text))
 
 
 def _normalise_title(text: str) -> str:
@@ -198,21 +197,15 @@ def _section_id_error(sections: Sequence[Section]) -> str | None:
     return None
 
 
-def _find_section(paper: Paper, title: str) -> Section | None:
-    index = _resolve_index(paper.sections, title)
-    return None if index is None else paper.sections[index]
-
-
-def _section_body_score(section: Section | None) -> float:
-    if section is None:
-        return 0.0
-    return min(10.0, _word_count(section.body) / 4.0)
-
-
-def _score_paper(paper: Paper) -> dict[str, float]:
+def _score_paper(
+    paper: Paper,
+    method_index: int | None,
+    related_index: int | None,
+) -> dict[str, float]:
     section_count = len(paper.sections)
+    word_counts = [_word_count(section.body) for section in paper.sections]
     average_words = (
-        sum(_word_count(section.body) for section in paper.sections) / section_count
+        sum(word_counts) / section_count
         if section_count
         else 0.0
     )
@@ -233,8 +226,16 @@ def _score_paper(paper: Paper) -> dict[str, float]:
         else 0.0
     )
     evidence = min(10.0, 10.0 * (0.6 * figure_coverage + 0.4 * citation_coverage))
-    methodology = _section_body_score(_find_section(paper, "Method"))
-    related_work = _section_body_score(_find_section(paper, "Related Work"))
+    methodology = (
+        0.0
+        if method_index is None
+        else min(10.0, word_counts[method_index] / 4.0)
+    )
+    related_work = (
+        0.0
+        if related_index is None
+        else min(10.0, word_counts[related_index] / 4.0)
+    )
 
     values = {
         "clarity": clarity,
@@ -297,30 +298,36 @@ class DeterministicCritic:
 
     @staticmethod
     def _methodology_suggestions(
-        draft: Paper, scores: Mapping[str, float]
+        draft: Paper,
+        scores: Mapping[str, float],
+        method_index: int | None,
     ) -> list[Suggestion]:
         if scores["methodology"] >= 10.0:
             return []
-        method = _find_section(draft, "Method")
         return [
             Suggestion(
                 "methodology",
-                method.id if method is not None else "Method",
+                draft.sections[method_index].id
+                if method_index is not None
+                else "Method",
                 METHOD_EDIT,
             )
         ]
 
     @staticmethod
     def _related_work_suggestions(
-        draft: Paper, scores: Mapping[str, float]
+        draft: Paper,
+        scores: Mapping[str, float],
+        related_index: int | None,
     ) -> list[Suggestion]:
         if scores["related_work"] >= 10.0:
             return []
-        related = _find_section(draft, "Related Work")
         return [
             Suggestion(
                 "related_work",
-                related.id if related is not None else "Related Work",
+                draft.sections[related_index].id
+                if related_index is not None
+                else "Related Work",
                 RELATED_EDIT,
             )
         ]
@@ -331,13 +338,15 @@ class DeterministicCritic:
             raise CritiqueError(section_error)
         if not draft.sections:
             raise CritiqueError("draft must contain at least one section")
-        scores = _score_paper(draft)
+        method_index = _resolve_index(draft.sections, "Method")
+        related_index = _resolve_index(draft.sections, "Related Work")
+        scores = _score_paper(draft, method_index, related_index)
         suggestions = [
             *self._clarity_suggestions(draft, scores),
             *self._novelty_suggestions(scores),
             *self._evidence_suggestions(draft, scores),
-            *self._methodology_suggestions(draft, scores),
-            *self._related_work_suggestions(draft, scores),
+            *self._methodology_suggestions(draft, scores, method_index),
+            *self._related_work_suggestions(draft, scores, related_index),
         ]
         return Critique(
             scores=scores,
@@ -352,7 +361,7 @@ def _slugify(text: str) -> str:
     return slug or "section"
 
 
-def _unique_slug(base: str, existing: set[str]) -> str:
+def _unique_slug(base: str, existing: Collection[str]) -> str:
     candidate = base
     suffix = 2
     while candidate in existing:
@@ -423,8 +432,12 @@ def _extend_evidence_refs(
 def _apply_section_suggestion(
     sections: list[Section],
     suggestion: Suggestion,
+    id_to_index: dict[str, int],
+    title_to_index: dict[str, int],
 ) -> None:
-    index = _resolve_index(sections, suggestion.target)
+    index = id_to_index.get(suggestion.target)
+    if index is None:
+        index = title_to_index.get(_normalise_title(suggestion.target))
     if index is None:
         canonical = {
             "methodology": "method",
@@ -436,10 +449,15 @@ def _apply_section_suggestion(
             )
         section_id = _unique_slug(
             _slugify(suggestion.target),
-            {section.id for section in sections},
+            id_to_index.keys(),
         )
         sections.append(
             Section(section_id, suggestion.target, body=suggestion.edit)
+        )
+        new_index = len(sections) - 1
+        id_to_index[section_id] = new_index
+        title_to_index.setdefault(
+            _normalise_title(suggestion.target), new_index
         )
         return
 
@@ -466,12 +484,19 @@ class DeterministicReviser:
             raise RevisionError(section_error)
         sections: list[Section] = list(draft.sections)
         originality_tag = draft.originality_tag
+        id_to_index: dict[str, int] = {}
+        title_to_index: dict[str, int] = {}
+        for index, section in enumerate(sections):
+            id_to_index[section.id] = index
+            title_to_index.setdefault(_normalise_title(section.title), index)
 
         for suggestion in suggestions:
             if suggestion.dimension == "novelty":
                 originality_tag = _apply_novelty(suggestion)
             else:
-                _apply_section_suggestion(sections, suggestion)
+                _apply_section_suggestion(
+                    sections, suggestion, id_to_index, title_to_index
+                )
 
         return Paper(
             title=draft.title,
