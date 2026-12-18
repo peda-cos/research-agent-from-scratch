@@ -33,10 +33,11 @@ Terminal = Literal["ok", "timeout", "oom", "crash"]
 _DEFAULT_POLL_INTERVAL_S = 0.02
 _DEFAULT_MAX_CAPTURE_CHARS = 65_536
 _DEFAULT_MAX_INTERMEDIATE_METRICS = 10_000
+_DEFAULT_MAX_INTERMEDIATE_CHARS = 8_388_608
 _MAX_LINE_CHARS = 1_048_576
 _READ_CHUNK_CHARS = 8_192
 _JOIN_TIMEOUT_S = 2.0
-_ESCAPED_JOIN_TIMEOUT_S = 1.0
+_KILL_GRACE_S = 2.0
 
 EXPERIMENT_SCRIPT = Path(__file__).resolve().parent / "experiments" / "sparsity_experiment.py"
 
@@ -59,16 +60,34 @@ class ExperimentSpec:
             raise ValueError("spec_id must be non-empty")
         if not self.script_path.strip():
             raise ValueError("script_path must be non-empty")
+        if isinstance(self.hypothesis_id, bool) or not isinstance(self.hypothesis_id, int):
+            raise ValueError("hypothesis_id must be an integer")
+        if isinstance(self.seed, bool) or not isinstance(self.seed, int):
+            raise ValueError("seed must be an integer")
         if not math.isfinite(self.wall_timeout_s) or self.wall_timeout_s <= 0:
             raise ValueError("wall_timeout_s must be a positive finite number")
-        if self.memory_cap_mb <= 0:
-            raise ValueError("memory_cap_mb must be positive")
+        if (
+            isinstance(self.memory_cap_mb, bool)
+            or not isinstance(self.memory_cap_mb, int)
+            or self.memory_cap_mb <= 0
+        ):
+            raise ValueError("memory_cap_mb must be a positive integer")
         if not self.metric_keys:
             raise ValueError("metric_keys must be non-empty")
-        if any(not key.strip() for key in self.metric_keys):
+        if any(not isinstance(key, str) or not key.strip() for key in self.metric_keys):
             raise ValueError("metric_keys must not contain blank keys")
         if len(set(self.metric_keys)) != len(self.metric_keys):
             raise ValueError("metric_keys must be unique")
+        if not isinstance(self.config, dict) or any(
+            not isinstance(key, str) for key in self.config
+        ):
+            raise ValueError("config must be a JSON object with string keys")
+        try:
+            json.dumps(self.config, allow_nan=False, sort_keys=True)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                "config must be JSON-serializable with finite numbers"
+            ) from exc
 
         object.__setattr__(self, "config", copy.deepcopy(self.config))
         object.__setattr__(self, "metric_keys", list(self.metric_keys))
@@ -134,80 +153,171 @@ class _StreamCapture:
         self._max_chars = max_chars
         self._on_line = on_line
         self._tail = ""
-        self._pending = ""
+        self._line_parts: list[str] = []
+        self._line_len = 0
+        self._line_oversized = False
 
     @property
     def text(self) -> str:
         return self._tail
 
+    def _reset_line(self) -> None:
+        self._line_parts.clear()
+        self._line_len = 0
+        self._line_oversized = False
+
+    def _append_piece(self, piece: str) -> None:
+        if not piece or self._line_oversized:
+            return
+        remaining = _MAX_LINE_CHARS - self._line_len
+        if len(piece) > remaining:
+            self._line_parts.clear()
+            self._line_len = 0
+            self._line_oversized = True
+            return
+        self._line_parts.append(piece)
+        self._line_len += len(piece)
+
+    def _finish_line(self) -> None:
+        if self._line_oversized:
+            self._reset_line()
+            return
+        line = "".join(self._line_parts)
+        self._reset_line()
+        if self._on_line is not None and line:
+            self._on_line(line)
+
     def feed(self, chunk: str) -> None:
         if not chunk:
             return
         self._tail = (self._tail + chunk)[-self._max_chars:] if self._max_chars else ""
-        self._pending += chunk
         start = 0
-        while True:
-            newline = self._pending.find("\n", start)
+        while start < len(chunk):
+            newline = chunk.find("\n", start)
             if newline < 0:
+                self._append_piece(chunk[start:])
                 break
-            if self._on_line is not None:
-                self._on_line(self._pending[start:newline])
+            self._append_piece(chunk[start:newline])
+            self._finish_line()
             start = newline + 1
-        if start:
-            self._pending = self._pending[start:]
-        if len(self._pending) > _MAX_LINE_CHARS:
-            self._pending = self._pending[-_MAX_LINE_CHARS:]
 
     def close(self) -> None:
-        if not self._pending:
-            return
-        line = self._pending
-        self._pending = ""
-        if self._on_line is not None:
-            self._on_line(line)
+        self._finish_line()
+
+
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"non-finite JSON constant: {value}")
+
+
+def _contains_nonfinite(value: object) -> bool:
+    if isinstance(value, float):
+        return not math.isfinite(value)
+    if isinstance(value, dict):
+        return any(_contains_nonfinite(item) for item in value.values())
+    if isinstance(value, list):
+        return any(_contains_nonfinite(item) for item in value)
+    return False
 
 
 class _MetricsParser:
     """Find the final metrics object while retaining bounded earlier objects."""
 
-    def __init__(self, required_keys: Sequence[str], max_intermediate: int) -> None:
+    def __init__(
+        self,
+        required_keys: Sequence[str],
+        max_intermediate: int,
+        max_intermediate_chars: int,
+    ) -> None:
         self._required = frozenset(required_keys)
-        self._intermediate: deque[dict[str, Any]] = deque(maxlen=max_intermediate)
-        self._after_final: deque[dict[str, Any]] = deque(maxlen=max_intermediate)
+        self._max_intermediate = max_intermediate
+        self._max_chars = max_intermediate_chars
+        # (serialized character length, sequence, object)
+        self._intermediate: deque[tuple[int, int, dict[str, Any]]] = deque()
+        self._after_final: deque[tuple[int, int, dict[str, Any]]] = deque()
+        self._total_chars = 0
+        self._sequence = 0
         self._metrics: dict[str, Any] | None = None
+        self._metrics_size = 0
+        self._metrics_seq = 0
+        self._lock = threading.Lock()
+        self._frozen = False
+
+    def _next_sequence(self) -> int:
+        self._sequence += 1
+        return self._sequence
+
+    def _evict_oldest(self) -> bool:
+        intermediate = self._intermediate[0] if self._intermediate else None
+        after_final = self._after_final[0] if self._after_final else None
+        if intermediate is None and after_final is None:
+            return False
+        if intermediate is not None and (
+            after_final is None or intermediate[1] < after_final[1]
+        ):
+            entry = self._intermediate.popleft()
+        else:
+            assert after_final is not None
+            entry = self._after_final.popleft()
+        self._total_chars -= entry[0]
+        return True
+
+    def _trim(self) -> None:
+        while self._total_chars > self._max_chars:
+            if not self._evict_oldest():
+                return
+
+    def _push(
+        self,
+        queue: deque[tuple[int, int, dict[str, Any]]],
+        size: int,
+        obj: dict[str, Any],
+    ) -> None:
+        queue.append((size, self._next_sequence(), obj))
+        self._total_chars += size
+        while len(self._intermediate) + len(self._after_final) > self._max_intermediate:
+            if not self._evict_oldest():
+                break
+        self._trim()
 
     def feed(self, line: str) -> None:
-        stripped = line.strip()
-        if not stripped:
-            return
-        try:
-            value = json.loads(stripped)
-        except (json.JSONDecodeError, RecursionError):
-            return
-        if not isinstance(value, dict):
-            return
-        obj = cast(dict[str, Any], value)
-        if all(key in obj for key in self._required):
-            if self._metrics is not None:
-                self._intermediate.append(self._metrics)
-            self._intermediate.extend(self._after_final)
-            self._after_final.clear()
-            self._metrics = obj
-        elif self._metrics is not None:
-            self._after_final.append(obj)
-        else:
-            self._intermediate.append(obj)
+        with self._lock:
+            if self._frozen:
+                return
+            stripped = line.strip()
+            if not stripped:
+                return
+            try:
+                value = json.loads(stripped, parse_constant=_reject_json_constant)
+            except (ValueError, RecursionError):
+                return
+            if not isinstance(value, dict) or _contains_nonfinite(value):
+                return
+            obj = cast(dict[str, Any], value)
+            size = len(stripped)
+            if all(key in obj for key in self._required):
+                if self._metrics is not None:
+                    self._intermediate.append(
+                        (self._metrics_size, self._metrics_seq, self._metrics)
+                    )
+                    self._total_chars += self._metrics_size
+                self._intermediate.extend(self._after_final)
+                self._after_final.clear()
+                self._metrics = obj
+                self._metrics_size = size
+                self._metrics_seq = self._next_sequence()
+                self._trim()
+            elif self._metrics is not None:
+                self._push(self._after_final, size, obj)
+            else:
+                self._push(self._intermediate, size, obj)
 
-    def result(self) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-        if self._metrics is None:
-            return {}, list(self._intermediate)
-        return self._metrics, list(self._intermediate)
-
-
-@dataclass(slots=True)
-class _MonitorState:
-    terminal: Terminal | None = None
-    peak_rss_mb: float | None = None
+    def freeze(self) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        with self._lock:
+            self._frozen = True
+            intermediate = [dict(entry[2]) for entry in self._intermediate]
+            if self._metrics is None:
+                return {}, intermediate
+            return dict(self._metrics), intermediate
 
 
 class ExperimentRunner:
@@ -219,6 +329,7 @@ class ExperimentRunner:
         poll_interval_s: float = _DEFAULT_POLL_INTERVAL_S,
         max_capture_chars: int = _DEFAULT_MAX_CAPTURE_CHARS,
         max_intermediate_metrics: int = _DEFAULT_MAX_INTERMEDIATE_METRICS,
+        max_intermediate_chars: int = _DEFAULT_MAX_INTERMEDIATE_CHARS,
         rss_sampler: RssSampler | None = None,
     ) -> None:
         if not math.isfinite(poll_interval_s) or poll_interval_s <= 0:
@@ -227,11 +338,16 @@ class ExperimentRunner:
             raise ValueError("max_capture_chars must be positive")
         if max_intermediate_metrics <= 0:
             raise ValueError("max_intermediate_metrics must be positive")
+        if max_intermediate_chars <= 0:
+            raise ValueError("max_intermediate_chars must be positive")
 
         self._poll_interval_s = poll_interval_s
         self._max_capture_chars = max_capture_chars
         self._max_intermediate_metrics = max_intermediate_metrics
-        self._rss_sampler: RssSampler = rss_sampler or ProcRssSampler()
+        self._max_intermediate_chars = max_intermediate_chars
+        self._rss_sampler: RssSampler = (
+            rss_sampler if rss_sampler is not None else ProcRssSampler()
+        )
 
     def run(self, spec: ExperimentSpec) -> ExperimentResult:
         config = copy.deepcopy(spec.config)
@@ -239,19 +355,24 @@ class ExperimentRunner:
 
         with tempfile.TemporaryDirectory(prefix="experiment_runner_") as tmp:
             config_path = Path(tmp) / "config.json"
-            config_path.write_text(json.dumps(config, sort_keys=True), encoding="utf-8")
+            config_path.write_text(
+                json.dumps(config, sort_keys=True, allow_nan=False),
+                encoding="utf-8",
+            )
             return self._run_process(spec, config_path)
 
     def _run_process(self, spec: ExperimentSpec, config_path: Path) -> ExperimentResult:
-        parser = _MetricsParser(spec.metric_keys, self._max_intermediate_metrics)
+        parser = _MetricsParser(
+            spec.metric_keys,
+            self._max_intermediate_metrics,
+            self._max_intermediate_chars,
+        )
         stdout_capture = _StreamCapture(self._max_capture_chars, parser.feed)
         stderr_capture = _StreamCapture(self._max_capture_chars)
-        state = _MonitorState()
-        stop = threading.Event()
 
         start_time = time.monotonic()
         proc: subprocess.Popen[str] = subprocess.Popen(
-            [sys.executable, spec.script_path, str(config_path)],
+            [sys.executable, "--", spec.script_path, str(config_path)],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -275,89 +396,95 @@ class ExperimentRunner:
             args=(stderr_stream, stderr_capture),
             daemon=True,
         )
-        stdout_thread.start()
-        stderr_thread.start()
-
-        monitor_thread = threading.Thread(
-            target=self._monitor,
-            args=(proc, spec, state, stop, start_time),
-            daemon=True,
+        threaded_streams = (
+            (stdout_thread, stdout_stream),
+            (stderr_thread, stderr_stream),
         )
-        monitor_thread.start()
+        started: list[tuple[threading.Thread, TextIO]] = []
+        exit_code: int | None = None
+        terminal: Terminal | None = None
+        peak_rss_mb: float | None = None
+        wall_time_s = 0.0
+        metrics: dict[str, Any] = {}
+        intermediate_metrics: list[dict[str, Any]] = []
 
-        exit_code = proc.wait()
-        wall_time_s = max(0.0, time.monotonic() - start_time)
-        stop.set()
+        try:
+            for thread, stream in threaded_streams:
+                thread.start()
+                started.append((thread, stream))
 
-        stdout_thread.join(timeout=_JOIN_TIMEOUT_S)
-        stderr_thread.join(timeout=_JOIN_TIMEOUT_S)
-        if stdout_thread.is_alive():
-            self._close_pipe(stdout_stream)
-            stdout_thread.join(timeout=_ESCAPED_JOIN_TIMEOUT_S)
-        if stderr_thread.is_alive():
-            self._close_pipe(stderr_stream)
-            stderr_thread.join(timeout=_ESCAPED_JOIN_TIMEOUT_S)
-        monitor_thread.join(timeout=_JOIN_TIMEOUT_S)
+            try:
+                memory_enabled = self._rss_sampler.available()
+            except Exception:
+                memory_enabled = False
+            if not memory_enabled:
+                logger.warning(
+                    "RSS polling unavailable; soft memory cap disabled; "
+                    "wall-clock timeout remains active"
+                )
 
-        terminal: Terminal
-        if state.terminal is not None:
-            terminal = state.terminal
-        elif exit_code != 0:
-            terminal = "crash"
-        else:
-            terminal = "ok"
+            while True:
+                elapsed = time.monotonic() - start_time
+                if elapsed >= spec.wall_timeout_s:
+                    terminal = "timeout"
+                    exit_code = self._reap_after_kill(proc)
+                    break
 
-        metrics, intermediate_metrics = parser.result()
+                code = proc.poll()
+                if code is not None:
+                    exit_code = code
+                    break
+
+                if memory_enabled:
+                    try:
+                        rss = self._rss_sampler.read_mb(proc.pid)
+                    except Exception:
+                        logger.warning(
+                            "RSS polling failed; soft memory cap disabled for "
+                            "the rest of the run"
+                        )
+                        memory_enabled = False
+                        rss = None
+                    if rss is not None:
+                        if peak_rss_mb is None or rss > peak_rss_mb:
+                            peak_rss_mb = rss
+                        if rss > spec.memory_cap_mb:
+                            terminal = "oom"
+                            exit_code = self._reap_after_kill(proc)
+                            break
+
+                remaining = spec.wall_timeout_s - (time.monotonic() - start_time)
+                if remaining <= 0:
+                    continue
+                time.sleep(min(self._poll_interval_s, remaining))
+        finally:
+            wall_time_s = max(0.0, time.monotonic() - start_time)
+            if proc.poll() is None:
+                exit_code = self._reap_after_kill(proc)
+            else:
+                self._kill_process_group(proc)
+            for thread, _ in started:
+                thread.join(timeout=_JOIN_TIMEOUT_S)
+            for thread, stream in threaded_streams:
+                if all(thread is not running for running, _ in started):
+                    self._close_pipe(stream)
+            metrics, intermediate_metrics = parser.freeze()
+
+        assert exit_code is not None
+        if terminal is None:
+            terminal = "crash" if exit_code != 0 else "ok"
         return ExperimentResult(
             spec_id=spec.spec_id,
             hypothesis_id=spec.hypothesis_id,
             exit_code=exit_code,
             terminal=terminal,
             wall_time_s=wall_time_s,
-            peak_rss_mb=state.peak_rss_mb,
+            peak_rss_mb=peak_rss_mb,
             metrics=metrics,
             intermediate_metrics=intermediate_metrics,
             stdout_tail=stdout_capture.text,
             stderr_tail=stderr_capture.text,
         )
-
-    def _monitor(
-        self,
-        proc: subprocess.Popen[str],
-        spec: ExperimentSpec,
-        state: _MonitorState,
-        stop: threading.Event,
-        start_time: float,
-    ) -> None:
-        memory_enabled = self._rss_sampler.available()
-        if not memory_enabled:
-            logger.warning(
-                "RSS polling unavailable; soft memory cap disabled; "
-                "wall-clock timeout remains active"
-            )
-
-        while not stop.is_set():
-            if proc.poll() is not None:
-                return
-
-            elapsed = time.monotonic() - start_time
-            remaining = spec.wall_timeout_s - elapsed
-            if remaining <= 0:
-                state.terminal = "timeout"
-                self._kill_process_group(proc)
-                return
-
-            if memory_enabled:
-                rss = self._rss_sampler.read_mb(proc.pid)
-                if rss is not None:
-                    if state.peak_rss_mb is None or rss > state.peak_rss_mb:
-                        state.peak_rss_mb = rss
-                    if rss > spec.memory_cap_mb:
-                        state.terminal = "oom"
-                        self._kill_process_group(proc)
-                        return
-
-            stop.wait(min(self._poll_interval_s, remaining))
 
     @staticmethod
     def _drain_stream(stream: TextIO, capture: _StreamCapture) -> None:
@@ -370,8 +497,10 @@ class ExperimentRunner:
         except (OSError, ValueError):
             pass
         finally:
-            capture.close()
-            ExperimentRunner._close_pipe(stream)
+            try:
+                capture.close()
+            finally:
+                ExperimentRunner._close_pipe(stream)
 
     @staticmethod
     def _close_pipe(stream: TextIO) -> None:
@@ -380,14 +509,30 @@ class ExperimentRunner:
         except (OSError, ValueError):
             pass
 
+    @classmethod
+    def _reap_after_kill(cls, proc: subprocess.Popen[str]) -> int:
+        cls._kill_process_group(proc)
+        try:
+            return proc.wait(timeout=_KILL_GRACE_S)
+        except subprocess.TimeoutExpired:
+            pass
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        try:
+            return proc.wait(timeout=_KILL_GRACE_S)
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError("experiment child did not exit after SIGKILL") from exc
+
     @staticmethod
     def _kill_process_group(proc: subprocess.Popen[str]) -> None:
         if os.name == "posix":
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
             except ProcessLookupError:
-                return
-            except PermissionError:
+                pass
+            except OSError:
                 pass
         try:
             proc.kill()
@@ -400,16 +545,24 @@ def ablate(base: ExperimentSpec, knob: str, values: list[Any]) -> list[Experimen
 
     if not knob.strip():
         raise ValueError("knob must be non-empty")
+    if knob == "__seed":
+        raise ValueError("__seed is reserved for ExperimentSpec.seed")
 
+    materialized = list(values)
     specs: list[ExperimentSpec] = []
-    for value in values:
+    seen_ids: set[str] = set()
+    for value in materialized:
+        spec_id = f"{base.spec_id}_{knob}_{value}"
+        if spec_id in seen_ids:
+            raise ValueError(f"ablation produces duplicate spec_id: {spec_id!r}")
+        seen_ids.add(spec_id)
         config = copy.deepcopy(base.config)
         config[knob] = copy.deepcopy(value)
         specs.append(
             replace(
                 base,
                 config=config,
-                spec_id=f"{base.spec_id}_{knob}_{value}",
+                spec_id=spec_id,
             )
         )
     return specs
@@ -437,9 +590,14 @@ class AblationRunner:
     ) -> AblationTable:
         if not knob.strip():
             raise ValueError("knob must be non-empty")
+        if knob == "__seed":
+            raise ValueError("__seed is reserved for ExperimentSpec.seed")
 
+        materialized = list(values)
         seen: set[Any] = set()
-        for value in values:
+        for value in materialized:
+            if isinstance(value, float) and not math.isfinite(value):
+                raise ValueError("ablation values must be finite")
             try:
                 hash(value)
             except TypeError as exc:
@@ -448,9 +606,9 @@ class AblationRunner:
                 raise ValueError("ablation values must be unique")
             seen.add(value)
 
-        specs = ablate(base, knob, values)
+        specs = ablate(base, knob, materialized)
         results: dict[Any, ExperimentResult] = {}
-        for spec, value in zip(specs, values):
+        for spec, value in zip(specs, materialized):
             results[value] = self._runner.run(spec)
         return AblationTable(knob=knob, results=results)
 
@@ -514,7 +672,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
 
     print("\n".join(lines))
-    return 0 if base_result.terminal == "ok" and timeout_result.terminal == "timeout" else 1
+    base_ok = base_result.terminal == "ok" and all(
+        key in base_result.metrics for key in base.metric_keys
+    )
+    timeout_ok = timeout_result.terminal == "timeout"
+    ablations_ok = all(
+        result.terminal == "ok"
+        and all(key in result.metrics for key in base.metric_keys)
+        for result in table.results.values()
+    )
+    return 0 if base_ok and timeout_ok and ablations_ok else 1
 
 
 if __name__ == "__main__":

@@ -99,13 +99,13 @@ $$
 \end{aligned}
 $$
 
-Defaults are `k1=1.5` and `b=0.75`. Query terms are de-duplicated in first-occurrence order. Terms absent from the corpus contribute nothing. Results are sorted by `(-score, paper_id)`; zero-score papers are omitted.
+Defaults are `k1=1.5` and `b=0.75`. `k1` and `b` must be non-boolean finite numbers in range; duplicate `Paper.id` values are rejected instead of silently overwriting postings or document lengths. Query terms are de-duplicated in first-occurrence order. Terms absent from the corpus contribute nothing. Results are sorted by `(-score, paper_id)`; zero-score papers are omitted.
 
 ### Graph pass
 
 `CitationGraph` builds two adjacency maps from the corpus. References become forward edges and their reverse citations become backward edges; the `citations` field is incorporated symmetrically, so the graph tolerates either direction being present. Unknown ids and self-edges are dropped.
 
-The traversal is a multi-source BFS seeded by the top `seed_k` BM25 hits (default `5`). It walks both directions and records the shortest hop distance. `max_hops` defaults to `2` and is validated to stay in `0..2`; lowering it tightens the pass without changing the caller.
+The traversal is a multi-source BFS seeded by the top `seed_k` BM25 hits (default `5`). It walks both directions and records the shortest hop distance. `expand(seed_ids, max_hops=2)` validates that `max_hops` is a non-boolean integer in `0..2`; lowering it tightens the pass without changing the caller.
 
 ### Merge and rank
 
@@ -124,7 +124,7 @@ final_score = w_bm25   * bm25_score_norm
 
 The ranked list is sorted by `(-final_score, paper_id)`, so equal scores never depend on dictionary or input order.
 
-`RetrievalConfig` exposes `k1`, `b`, `max_hops`, `seed_k`, and the three weights. It rejects non-finite or out-of-range values and weights that sum to zero.
+`RetrievalConfig` exposes `k1`, `b`, `max_hops`, `seed_k`, and the three weights. It rejects booleans, non-numeric, non-finite, or out-of-range values and weights that sum to zero.
 
 ## Mock corpus and API boundary
 
@@ -170,7 +170,7 @@ client = RetrievalClient(arxiv_adapter, semantic_scholar_adapter)
 result = client.retrieve("sparse attention for long context inference")
 ```
 
-A real adapter must return records with the keys `id`, `title`, `abstract`, `year`, `authors`, and, where available, `references` and `citations`. `id` must be stable and shared across both adapters; for example, map both providers to a canonical identifier before merging. `RetrievalClient` builds the BM25 index and citation graph at construction, so a live adapter must supply a complete candidate snapshot (or the application must construct a new client after refreshing it). Searching a live API per query would require a different index lifecycle and is not implemented here.
+A real adapter must return records with the keys `id`, `title`, `abstract`, `year`, `authors`, and, where available, `references` and `citations`. `id` must be stable and shared across both adapters; for example, map both providers to a canonical identifier before merging. Non-mapping records and duplicate ids within one client raise `ValueError`; the union loader does not overwrite records last-wins. `authors` must be present in at least one source record (an explicit empty list is valid), otherwise loading raises `ValueError` naming the missing field. `RetrievalClient` builds the BM25 index and citation graph at construction, so a live adapter must supply a complete candidate snapshot (or the application must construct a new client after refreshing it). Searching a live API per query would require a different index lifecycle and is not implemented here.
 
 The real endpoints used by such an adapter are:
 
@@ -183,7 +183,7 @@ No live retrieval endpoint was called by the module, its tests, or its measureme
 
 Measured locally with Python 3.14.10 on Linux x86-64, using the default deterministic corpus and configuration:
 
-- `./verify.sh`: `mypy 2.4.1 --strict` reports no issues in 4 source files; **15/15 tests pass**; two default CLI runs compare byte-identical.
+- `./verify.sh`: `mypy 2.4.1 --strict` reports no issues in 4 source files; **21/21 tests pass**; two default CLI runs compare byte-identical. Running the test file directly with `PYTHONPATH=.` registers all tests because the `unittest.main()` guard is at the end of the file.
 - Default demo: 100 papers, lexical hits `36`, graph-only hits `10`, merged hits `46`; top score `1.0000`, average score `0.4519`.
 - `p019` ranks first with `final_score = 1.0000`, `bm25_score = 15.8923`, and distance `0`.
 - The graph-only rescue `p010` ranks 39th with `final_score = 0.2689`, `bm25_score = 0.0000`, distance `1`, and `graph_score = 0.6`. It is absent when the demo is run with `--hops 0`.

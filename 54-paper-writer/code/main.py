@@ -16,11 +16,18 @@ import re
 import shutil
 import sys
 import tempfile
-from collections.abc import Mapping, Sequence
+import threading
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
-from typing import Protocol, cast
+from typing import Any, Protocol, cast
+
+try:
+    import fcntl as _fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    _fcntl = cast(Any, None)
 
 
 class PaperValidationError(ValueError):
@@ -140,12 +147,21 @@ _LATEX_ESCAPES = {
     "~": r"\textasciitilde{}",
     "^": r"\textasciicircum{}",
 }
+_BIBTEX_ESCAPES = {
+    **_LATEX_ESCAPES,
+    "{": r"\textbraceleft{}",
+    "}": r"\textbraceright{}",
+}
 
 
 def escape_latex(text: str) -> str:
     """Escape every LaTeX-special character in one pass."""
 
     return "".join(_LATEX_ESCAPES.get(character, character) for character in text)
+
+
+def _escape_bibtex(text: str) -> str:
+    return "".join(_BIBTEX_ESCAPES.get(character, character) for character in text)
 
 
 def validate_paper(paper: Paper) -> None:
@@ -187,20 +203,40 @@ def validate_paper(paper: Paper) -> None:
 
     seen_keys: set[str] = set()
     for entry in paper.bibliography:
-        if entry.key in seen_keys:
+        if not isinstance(entry.key, str):
+            raise PaperValidationError("bibliography key must be a string")
+        normalized_key = entry.key.casefold()
+        if normalized_key in seen_keys:
             raise PaperValidationError(
                 f"duplicate bibliography key: '{entry.key}'"
             )
-        seen_keys.add(entry.key)
+        seen_keys.add(normalized_key)
         if not _BIB_KEY_RE.fullmatch(entry.key):
             raise PaperValidationError(
                 f"invalid bibliography key: '{entry.key}'"
             )
-        if not _ENTRY_TYPE_RE.fullmatch(entry.entry_type):
+        if not isinstance(entry.entry_type, str) or not _ENTRY_TYPE_RE.fullmatch(
+            entry.entry_type
+        ):
             raise PaperValidationError(
                 f"invalid bibliography entry type: '{entry.entry_type}'"
             )
+        if entry.entry_type.casefold() in {"comment", "preamble", "string"}:
+            raise PaperValidationError(
+                f"reserved bibliography entry type: '{entry.entry_type}'"
+            )
+        seen_fields: set[str] = set()
         for name, value in entry.fields.items():
+            if not isinstance(name, str):
+                raise PaperValidationError(
+                    f"bibliography field name on '{entry.key}' must be a string"
+                )
+            normalized_field = name.casefold()
+            if normalized_field in seen_fields:
+                raise PaperValidationError(
+                    f"duplicate bibliography field '{name}' on '{entry.key}'"
+                )
+            seen_fields.add(normalized_field)
             if not _FIELD_NAME_RE.fullmatch(name):
                 raise PaperValidationError(
                     f"invalid bibliography field name: '{name}' on '{entry.key}'"
@@ -212,7 +248,7 @@ def validate_paper(paper: Paper) -> None:
 
     for section in paper.sections:
         for key in section.cites:
-            if key not in seen_keys:
+            if key.casefold() not in seen_keys:
                 raise PaperValidationError(
                     f"section '{section.id}' cites undeclared key '{key}'"
                 )
@@ -248,11 +284,19 @@ def _render_body(body: str, section: Section) -> str:
 
 
 def _render_figure(figure: Figure) -> str:
+    path = figure.path.as_posix()
+    if (
+        not re.fullmatch(r"[A-Za-z0-9._/-]+", path)
+        or any(part == ".." for part in figure.path.parts)
+    ):
+        raise PaperValidationError(
+            f"figure '{figure.id}' path is not safe for LaTeX: '{path}'"
+        )
     return "\n".join(
         (
             r"\begin{figure}[htbp]",
             r"\centering",
-            rf"\includegraphics[width=0.85\linewidth]{{{figure.path.as_posix()}}}",
+            rf"\includegraphics[width=0.85\linewidth]{{{path}}}",
             rf"\caption{{{escape_latex(figure.caption)}}}",
             rf"\label{{{figure.label}}}",
             r"\end{figure}",
@@ -265,7 +309,7 @@ def _render_bibliography(paper: Paper) -> str:
     for entry in paper.bibliography:
         lines = [f"@{entry.entry_type}{{{entry.key},"]
         lines.extend(
-            f"  {name} = {{{escape_latex(value)}}},"
+            f"  {name} = {{{_escape_bibtex(value)}}},"
             for name, value in entry.fields.items()
         )
         lines.append("}")
@@ -299,6 +343,8 @@ def read_experiment_manifest(
         manifest_paths = [Path(paths)]
     else:
         manifest_paths = [Path(path) for path in paths]
+    if not manifest_paths:
+        raise PaperValidationError("at least one experiment manifest is required")
 
     figures: list[Figure] = []
     counter = 0
@@ -311,9 +357,9 @@ def read_experiment_manifest(
             ) from exc
         try:
             raw: object = json.loads(text)
-        except json.JSONDecodeError as exc:
+        except (ValueError, RecursionError) as exc:
             raise PaperValidationError(
-                f"invalid JSON in experiment manifest '{manifest_path}': {exc.msg}"
+                f"invalid JSON in experiment manifest '{manifest_path}': {exc}"
             ) from exc
 
         root = _as_object(raw, f"experiment manifest '{manifest_path}'")
@@ -353,12 +399,24 @@ def read_experiment_manifest(
                 source = manifest_path.parent / source
             try:
                 source = source.resolve(strict=True)
-            except OSError as exc:
+            except FileNotFoundError as exc:
                 raise PaperValidationError(
                     f"experiment manifest '{manifest_path}' artifact {index} "
                     f"file not found: {source}"
                 ) from exc
-            if not source.is_file():
+            except (OSError, RuntimeError, ValueError) as exc:
+                raise PaperValidationError(
+                    f"experiment manifest '{manifest_path}' artifact {index} "
+                    f"invalid path: {source}"
+                ) from exc
+            try:
+                is_file = source.is_file()
+            except (OSError, ValueError) as exc:
+                raise PaperValidationError(
+                    f"experiment manifest '{manifest_path}' artifact {index} "
+                    f"invalid path: {source}"
+                ) from exc
+            if not is_file:
                 raise PaperValidationError(
                     f"experiment manifest '{manifest_path}' artifact {index} "
                     f"file not found: {source}"
@@ -444,8 +502,33 @@ def render_latex(paper: Paper) -> str:
     return "\n\n".join(parts) + "\n"
 
 
+_OUTPUT_LOCKS_GUARD = threading.Lock()
+_OUTPUT_LOCKS: dict[Path, threading.Lock] = {}
+
+
+def _output_thread_lock(output: Path) -> threading.Lock:
+    key = output.parent.resolve()
+    with _OUTPUT_LOCKS_GUARD:
+        return _OUTPUT_LOCKS.setdefault(key, threading.Lock())
+
+
+@contextmanager
+def _commit_lock(output: Path) -> Iterator[None]:
+    with _output_thread_lock(output):
+        if _fcntl is None:
+            yield
+            return
+        fd = os.open(output.parent.resolve(), os.O_RDONLY)
+        try:
+            _fcntl.flock(fd, _fcntl.LOCK_EX)
+            yield
+        finally:
+            _fcntl.flock(fd, _fcntl.LOCK_UN)
+            os.close(fd)
+
+
 def _check_output_dir(output: Path) -> None:
-    if not output.name:
+    if output.name in {"", ".", ".."}:
         raise PaperValidationError(f"invalid output path: {output}")
     if output.is_symlink():
         raise PaperValidationError(f"output path is a symlink: {output}")
@@ -511,7 +594,9 @@ class PaperWriter:
     """Fill prose, validate, and emit one paper directory atomically."""
 
     def __init__(self, prose_generator: ProseGenerator | None = None) -> None:
-        self._prose_generator = prose_generator or MockProseGenerator()
+        self._prose_generator = (
+            prose_generator if prose_generator is not None else MockProseGenerator()
+        )
 
     def write(self, paper: Paper, output_dir: str | Path) -> Path:
         output = Path(output_dir)
@@ -524,6 +609,7 @@ class PaperWriter:
         return output
 
     def _prepare(self, paper: Paper) -> _PreparedPaper:
+        validate_paper(paper)
         filled_sections = tuple(
             replace(section, body=self._prose_generator.generate(section))
             if not section.body.strip()
@@ -536,8 +622,14 @@ class PaperWriter:
         copies: list[tuple[Path, Path]] = []
         figures: list[Figure] = []
         for index, figure in enumerate(prepared.figures, start=1):
-            source = figure.path.expanduser()
-            if not source.is_file():
+            try:
+                source = figure.path.expanduser()
+                exists = source.is_file()
+            except (OSError, RuntimeError, ValueError) as exc:
+                raise PaperValidationError(
+                    f"figure '{figure.id}' has an invalid path: {figure.path}"
+                ) from exc
+            if not exists:
                 raise PaperValidationError(
                     f"figure '{figure.id}' file not found: {source}"
                 )
@@ -592,24 +684,59 @@ class PaperWriter:
                 for source, relative in copies:
                     shutil.copyfile(source, stage / relative)
 
-            if output.exists():
-                backup = Path(
-                    tempfile.mkdtemp(
-                        prefix=f".{output.name}.backup-",
-                        dir=output.parent,
-                    )
-                )
-                os.replace(output, backup)
-            try:
-                os.replace(stage, output)
-            except BaseException:
+            with _commit_lock(output):
+                _check_output_dir(output)
+                try:
+                    if output.exists():
+                        backup = Path(
+                            tempfile.mkdtemp(
+                                prefix=f".{output.name}.backup-",
+                                dir=output.parent,
+                            )
+                        )
+                        os.replace(output, backup)
+                    os.replace(stage, output)
+                except BaseException as exc:
+                    if backup is not None and backup.exists():
+                        if not output.exists():
+                            try:
+                                os.replace(backup, output)
+                            except BaseException as restore_exc:
+                                raise PaperValidationError(
+                                    f"failed to restore previous output from "
+                                    f"{backup}: {restore_exc}"
+                                ) from restore_exc
+                        elif not stage.exists():
+                            try:
+                                shutil.rmtree(backup)
+                            except OSError as cleanup_exc:
+                                raise PaperValidationError(
+                                    f"output committed but backup {backup} "
+                                    f"could not be removed: {cleanup_exc}"
+                                ) from cleanup_exc
+                            backup = None
+                        elif backup.is_dir() and not any(backup.iterdir()):
+                            try:
+                                backup.rmdir()
+                            except OSError:
+                                pass
+                            backup = None
+                        else:
+                            raise PaperValidationError(
+                                f"could not install new output; previous output "
+                                f"is preserved at {backup}"
+                            ) from exc
+                    raise
                 if backup is not None:
-                    os.replace(backup, output)
+                    cleanup_backup = backup
                     backup = None
-                raise
-            if backup is not None:
-                shutil.rmtree(backup, ignore_errors=True)
-                backup = None
+                    try:
+                        shutil.rmtree(cleanup_backup)
+                    except OSError as exc:
+                        raise PaperValidationError(
+                            f"new output committed but backup {cleanup_backup} "
+                            f"could not be removed: {exc}"
+                        ) from exc
         finally:
             shutil.rmtree(stage, ignore_errors=True)
 

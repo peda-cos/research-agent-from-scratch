@@ -33,7 +33,7 @@ flowchart LR
 | --- | --- | --- |
 | Seed | `seed_hypotheses`, `follow_up_hypothesis` (local) | Three seeds plus one fixed follow-up per branch; six trials total. |
 | Scheduler | `IterationScheduler` (lesson 56) | UCB1 over branch statistics, three asyncio slots, budgets, typed stop reason. |
-| Runner | `run_hypothesis` (local async function) | Reads a fixed `reward`, `delay_ms`, and `generation` from the payload; returns an upstream `Result`. |
+| Runner | `run_hypothesis` (local async function) | Validates `reward` in `[0, 1]`, non-negative `delay_ms`, and non-negative integer `generation` up front and per run; returns an upstream `Result`. Any failed experiment trace aborts the demo before output. |
 | Trigger bus | `ScheduleReport.paper_triggers` (lesson 56) | One `PaperTrigger` per branch when that branch's mean crosses `0.7`. |
 | Picker | `pick_best_branch` (local) | Highest trigger mean; ties break alphabetically by branch id. |
 | Critic | `CriticLoop` with `DeterministicCritic`/`DeterministicReviser` (lesson 55) | Five scored dimensions, structured suggestions, target/plateau/budget verdict. |
@@ -141,17 +141,24 @@ failure short-circuits the remaining stages.
 | Error | Raised by | Effect |
 | --- | --- | --- |
 | `UpstreamContractError` | Module loader | A lesson file or required public symbol is missing. Raised while importing `code.main`; `verify.sh` preflights the paths with a clearer message. |
+| `DemoError` | Demo validation/seams | Invalid output path, invalid payload, failed experiment trace, wrong writer directory, unreadable or malformed manifest, or unsafe manifest figure path. Propagates before any live output changes. |
 | `SchedulerError` (lesson 56) | Scheduler constructor/run | Duplicate hypothesis ids, invalid config, or a broken participant protocol. Propagates before any output. |
 | `BestResultError` | `pick_best_branch` | The report is not a `ScheduleReport` or a trigger names an unknown branch. |
 | `NoTriggerError` | `pick_best_branch` | No branch crossed the paper threshold. The writer is never constructed or invoked, and no output files are written. |
-| `PaperValidationError` (lesson 54) | `PaperWriter.write` | A contract break such as a missing figure file or an undeclared citation. No report or digest is written. |
+| `PaperValidationError` (lesson 54) | `PaperWriter.write` | A contract break such as a missing figure file or an undeclared citation. Previous complete output is preserved and no report or digest is published. |
+| `CriticLoopError` (lesson 55) | Critic loop | A critic returned the wrong round or the loop was misconfigured. CLI exits 1 with a typed `error:` line and no traceback. |
 | `CritiqueError` / `RevisionError` (lesson 55) | Critic loop | The critic or reviser broke its structured protocol. Propagates before the writer. |
 
-`run_demo` creates the output directory only after the picker succeeds. A
-failure after that point can leave `reward-chart.png` or a partial `paper/`
-directory, but never `demo-report.json` or `demo-digest.json`. The tests pin the
-no-trigger short-circuit (with a writer that fails if called) and a forced
-writer validation error.
+`run_demo` validates hypothesis payloads before scheduling and scans the
+scheduler trace for failed experiment events before picking a branch. All
+artifacts are built in a sibling `.stage-*` directory; a successful run swaps
+the complete stage into the output under an in-process lock plus advisory
+`flock` and removes the backup. A failed run removes its stage and leaves a
+previously published complete output byte-identical, so it never mixes new
+chart/report files with an older paper. The tests pin the no-trigger
+short-circuit, invalid payloads, failed traces, a forced writer validation
+error, a forced publish failure, wrong writer directories, malformed manifests,
+and stale/unrelated output paths.
 
 ## Stage walkthrough
 
@@ -235,12 +242,20 @@ every branch value and the selected branch.
 
 ### Report and digest
 
-`run_demo` reads the emitted `manifest.json` back and puts it verbatim in the
-`DemoReport`. It then writes `demo-report.json` (full) and `demo-digest.json`
-(stable projection). The digest includes branch summaries, sorted triggers,
-sorted dispatched ids, event-kind counts, critic payload, paper manifest, and
-the chosen branch/reward. `verify.sh` compares the digest and the paper
-artifacts across two independent runs.
+`run_demo` reads the emitted `manifest.json` back, validates that sections and
+figures are non-empty lists, citations is a list, and every figure entry is an
+object whose relative path resolves to an existing file inside `paper/`, then
+puts it verbatim in the `DemoReport`. It stages `demo-report.json` (full) and
+`demo-digest.json` (stable projection) beside the chart and paper before the
+single atomic directory swap. The digest includes branch summaries, sorted
+triggers, sorted dispatched ids, event-kind counts, critic payload, paper
+manifest, and the chosen branch/reward. `verify.sh` compares the digest and the
+paper artifacts across two independent runs.
+
+The output path is expanded, made absolute, and checked before work starts:
+empty/whitespace paths, `.`/`..`, symlinks, non-directory targets, and existing
+directories containing anything outside `reward-chart.png`, `paper`,
+`demo-report.json`, and `demo-digest.json` are rejected with `DemoError`.
 
 ## Measured results
 

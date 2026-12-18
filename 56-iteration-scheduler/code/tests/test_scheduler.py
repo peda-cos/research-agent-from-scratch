@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import json
 import math
+import tempfile
 import unittest
+from pathlib import Path
+from typing import Any, cast
+from unittest import mock
 
 from code.main import (
     BranchStats,
@@ -14,8 +19,10 @@ from code.main import (
     Result,
     SchedulerError,
     make_deterministic_expander,
+    make_deterministic_runner,
     report_to_dict,
     ucb_score,
+    write_json,
 )
 
 
@@ -33,6 +40,18 @@ def _number(value: object) -> float:
 
 
 class ValidationTests(unittest.TestCase):
+    def test_huge_integer_config_raises_scheduler_error(self) -> None:
+        async def runner(hypothesis: Hypothesis) -> Result:
+            return Result(hypothesis.id, hypothesis.branch, 0.5)
+
+        with self.assertRaises(SchedulerError):
+            make_deterministic_runner(default_delay_ms=10**400)
+        with self.assertRaises(SchedulerError):
+            IterationScheduler(
+                [Hypothesis("h", "a")],
+                runner,
+                exploration_c=cast(Any, 10**400),
+            )
     def test_contract_and_configuration_validation(self) -> None:
         with self.assertRaises(SchedulerError):
             Hypothesis("", "branch")
@@ -88,6 +107,109 @@ class ScoringTests(unittest.TestCase):
             ucb_score(stats, total_runs=3, exploration_c=math.sqrt(2.0))
         with self.assertRaises(SchedulerError):
             ucb_score(stats, total_runs=10, exploration_c=-1.0)
+
+
+class HardeningTests(unittest.IsolatedAsyncioTestCase):
+    async def test_follow_up_lineage_reaches_generation_two(self) -> None:
+        base = make_deterministic_runner(default_delay_ms=0.0, default_reward=0.95)
+        seen: list[tuple[str, object]] = []
+
+        async def recording_runner(hypothesis: Hypothesis) -> Result:
+            seen.append((hypothesis.id, hypothesis.payload.get("generation", 0)))
+            return await base(hypothesis)
+
+        scheduler = IterationScheduler(
+            [
+                Hypothesis(
+                    "root",
+                    "branch",
+                    payload={"reward": 0.95, "delay_ms": 0.0},
+                )
+            ],
+            recording_runner,
+            expander=make_deterministic_expander(reward_step=0.1),
+            slots=1,
+            max_experiments=5,
+            max_seconds=2.0,
+        )
+        await scheduler.run()
+        self.assertIn(("root", 0), seen)
+        self.assertTrue(any(generation == 2 for _, generation in seen), seen)
+
+    async def test_protocol_error_does_not_orphan_sibling_task(self) -> None:
+        loop = asyncio.get_running_loop()
+        context: dict[str, Any] = {}
+        previous_handler = loop.get_exception_handler()
+        loop.set_exception_handler(
+            lambda _loop, ctx: context.setdefault("messages", []).append(ctx)
+        )
+        try:
+            async def runner(hypothesis: Hypothesis) -> Result:
+                await asyncio.sleep(0)
+                if hypothesis.id == "bad":
+                    return Result(hypothesis.id, "wrong-branch", 0.5)
+                raise RuntimeError("sibling boom")
+
+            hypotheses = [
+                Hypothesis("bad", "a"),
+                Hypothesis("sibling", "b"),
+            ]
+            scheduler = IterationScheduler(
+                hypotheses,
+                runner,
+                slots=2,
+                max_experiments=2,
+                max_seconds=2.0,
+            )
+            with self.assertRaisesRegex(SchedulerError, "branch"):
+                await scheduler.run()
+            await asyncio.sleep(0)
+            gc.collect()
+        finally:
+            loop.set_exception_handler(previous_handler)
+        self.assertNotIn("messages", context)
+
+    async def test_sibling_is_cancelled_when_first_result_breaks_protocol(self) -> None:
+        cancelled = asyncio.Event()
+        ready = asyncio.Event()
+
+        async def runner(hypothesis: Hypothesis) -> Result:
+            if hypothesis.id == "bad":
+                ready.set()
+                return Result(hypothesis.id, "wrong-branch", 0.5)
+            ready.set()
+            try:
+                await asyncio.sleep(60)
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+            return Result(hypothesis.id, hypothesis.branch, 0.5)
+
+        scheduler = IterationScheduler(
+            [Hypothesis("bad", "a"), Hypothesis("slow", "b")],
+            runner,
+            slots=2,
+            max_experiments=2,
+            max_seconds=5.0,
+        )
+        with self.assertRaisesRegex(SchedulerError, "branch"):
+            await scheduler.run()
+        self.assertTrue(cancelled.is_set())
+
+
+class AtomicWriteTests(unittest.TestCase):
+    def test_failed_atomic_write_preserves_target(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            target = root / "report.json"
+            target.write_text("previous\n", encoding="utf-8")
+            with mock.patch(
+                "code.main.os.replace", side_effect=OSError("swap failed")
+            ):
+                with self.assertRaisesRegex(OSError, "swap failed"):
+                    write_json(target, {"verdict": "new"})
+            self.assertEqual(target.read_text(encoding="utf-8"), "previous\n")
+            self.assertEqual([entry.name for entry in root.iterdir()], ["report.json"])
 
 
 class SelectionTests(unittest.IsolatedAsyncioTestCase):

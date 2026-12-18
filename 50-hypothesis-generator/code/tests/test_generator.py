@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import unittest
+from typing import Any, cast
 
 from code.main import (
+    DEMO_PROMPT,
     MOCK_FALLBACK,
     GeneratorConfig,
     Hypothesis,
@@ -309,6 +311,133 @@ class GeneratorTests(unittest.TestCase):
     def test_empty_seed_prompt_rejected(self) -> None:
         with self.assertRaises(ValueError):
             HypothesisGenerator().run("   \n")
+
+
+class HardeningTests(unittest.TestCase):
+    def test_identical_non_ascii_claims_are_deduplicated(self) -> None:
+        response = make_response("Ação reduz erros em modelos pequenos.")
+
+        class Scripted:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def sample(self, prompt: str, temperature: float, seed: int) -> str:
+                self.calls += 1
+                return response
+
+        llm = Scripted()
+        config = GeneratorConfig(
+            n_passes=2,
+            t_min=0.2,
+            t_max=0.4,
+            novelty_threshold=0.25,
+        )
+        generator = HypothesisGenerator(config=config, llm=llm)
+        queue = generator.run("prompt")
+        report = generator.last_report
+        assert report is not None
+        self.assertEqual(len(queue), 1)
+        self.assertEqual(report.parsed, 2)
+        self.assertEqual(report.duplicates_rejected, 1)
+        self.assertEqual(report.accepted, 1)
+
+    def test_punctuation_only_claim_and_non_string_response_are_parse_failures(self) -> None:
+        with self.assertRaises(HypothesisParseError):
+            parse_response(make_response("!!! --- ..."))
+
+        class NonStringLLM:
+            def sample(self, prompt: str, temperature: float, seed: int) -> Any:
+                return None
+
+        generator = HypothesisGenerator(
+            config=GeneratorConfig(n_passes=2),
+            llm=cast(Any, NonStringLLM()),
+        )
+        queue = generator.run("prompt")
+        report = generator.last_report
+        assert report is not None
+        self.assertEqual(queue, [])
+        self.assertEqual(report.parse_failures, 2)
+        self.assertEqual(report.parsed, 0)
+
+    def test_provider_exception_propagates(self) -> None:
+        class RaisingLLM:
+            def sample(self, prompt: str, temperature: float, seed: int) -> str:
+                raise RuntimeError("provider down")
+
+        generator = HypothesisGenerator(llm=RaisingLLM())
+        with self.assertRaisesRegex(RuntimeError, "provider down"):
+            generator.run("prompt")
+        self.assertIsNone(generator.last_report)
+
+    def test_bool_config_values_are_rejected(self) -> None:
+        bad_settings: list[dict[str, Any]] = [
+            {"n_passes": True},
+            {"t_min": True},
+            {"specificity_target": True},
+            {"embedding_dimensions": True},
+        ]
+        for settings in bad_settings:
+            with self.subTest(settings=settings):
+                with self.assertRaises(ValueError):
+                    GeneratorConfig(**cast(Any, settings))
+        with self.assertRaises(ValueError):
+            embed("text", cast(Any, True))
+        with self.assertRaises(ValueError):
+            specificity_score(["a"], cast(Any, True))
+
+    def test_failed_run_clears_previous_report(self) -> None:
+        generator = HypothesisGenerator()
+        queue = generator.run(DEMO_PROMPT)
+        self.assertTrue(queue)
+        self.assertIsNotNone(generator.last_report)
+        with self.assertRaises(ValueError):
+            generator.run("   ")
+        self.assertIsNone(generator.last_report)
+
+    def test_mock_llm_rejects_empty_or_whitespace_variants(self) -> None:
+        for value in ("", "   ", ("valid", ""), ["   "], 42):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    MockLLM({("prompt", 0): cast(Any, value)})
+
+    def test_falsy_config_and_llm_are_retained(self) -> None:
+        class FalsyConfig:
+            embedding_dimensions = 16
+            novelty_threshold = 0.25
+            specificity_target = 3
+            w_novelty = 0.4
+            w_specificity = 0.3
+            w_testability = 0.3
+
+            def __bool__(self) -> bool:
+                return False
+
+            def schedule(self) -> tuple[float, ...]:
+                return (0.2,)
+
+        class FalsyLLM:
+            def __bool__(self) -> bool:
+                return False
+
+            def sample(self, prompt: str, temperature: float, seed: int) -> str:
+                return make_response("Falsy sampler still produces a valid claim.")
+
+        config = FalsyConfig()
+        llm = FalsyLLM()
+        generator = HypothesisGenerator(
+            config=cast(Any, config),
+            llm=cast(Any, llm),
+        )
+        self.assertIs(generator.config, config)
+        self.assertIs(generator.llm, llm)
+        queue = generator.run("prompt")
+        self.assertEqual(len(queue), 1)
+
+    def test_whitespace_only_testability_inputs_score_as_absent(self) -> None:
+        self.assertEqual(testability_score("   ", "baseline-2024"), 0.0)
+        self.assertEqual(testability_score("metric", "   "), 0.5)
+        self.assertEqual(testability_score("   ", "   "), 0.0)
 
 
 if __name__ == "__main__":

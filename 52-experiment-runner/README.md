@@ -54,7 +54,7 @@ flowchart TD
     C --> D[Popen: new session, stdin DEVNULL]
     D --> E[stdout reader thread]
     D --> F[stderr reader thread]
-    D --> G[monitor thread]
+    D --> G[main-thread supervisor]
     G --> H{wall clock exceeded?}
     H -- yes --> K[kill process group, terminal=timeout]
     G --> I{RSS polled above cap?}
@@ -73,7 +73,7 @@ flowchart TD
 | --- | --- |
 | `ExperimentSpec` | Validated, immutable description of one experiment: id, hypothesis link, script, config, seed, limits, and metric keys. |
 | `ExperimentResult` | Terminal state, exit code, wall time, peak observed RSS, final metrics, intermediate metrics, and stdout/stderr tails. |
-| `ExperimentRunner` | Owns config serialisation, spawn, pipe readers, the monitor thread, the kill path, and result assembly. |
+| `ExperimentRunner` | Owns config serialisation, spawn, pipe readers, main-thread supervision, the kill/reap path, and frozen result assembly. |
 | `ProcRssSampler` | Reads `VmRSS` from Linux `/proc/<pid>/status`; reports unavailable elsewhere. |
 | `ablate` | Expands a base spec into one spec per knob value with a derived id. |
 | `AblationRunner` / `AblationTable` | Executes specs in order and returns results keyed by knob value. |
@@ -107,14 +107,16 @@ ExperimentResult
   stderr_tail          : str
 ```
 
-`ExperimentSpec` rejects a blank id or script path, a non-finite or non-positive
-wall timeout, a non-positive memory cap, and empty, blank, or duplicate metric
-keys. It defensively deep-copies the config and copies the metric-key list, so
-mutating the caller's dictionary after construction cannot alter a queued run.
+`ExperimentSpec` rejects a blank id or script path, non-integer `hypothesis_id`
+or `seed`, a non-finite or non-positive wall timeout, a non-positive non-integer
+memory cap, empty/blank/non-string/duplicate metric keys, and a config that is
+not a JSON object with string keys and finite serializable values. It
+defensively deep-copies the config and copies the metric-key list, so mutating
+the caller's dictionary after construction cannot alter a queued run.
 
 Terminal classification is ordered:
 
-1. `timeout` or `oom` from the monitor wins over everything else.
+1. `timeout` or `oom` from the supervisor wins over everything else.
 2. Any other non-zero exit code is `crash`, even when the child printed metrics.
 3. Only a zero exit with no limit trip is `ok`.
 
@@ -138,55 +140,66 @@ mutated.
 
 ### Spawn and capture
 
-The command is `[sys.executable, spec.script_path, config_path]`, with
+The command is `[sys.executable, "--", spec.script_path, config_path]`, with
 `shell=False`, `stdin=DEVNULL`, and stdout/stderr pipes. Using `sys.executable`
 means the child runs in the same Python environment as the runner; under
-`verify.sh` that environment has the pinned NumPy.
+`verify.sh` that environment has the pinned NumPy. The `--` keeps relative
+script names beginning with `-` from being parsed as interpreter options.
 
 Two daemon reader threads call `readline()` with an 8,192-character limit. This
 is important: a plain `read(8192)` on a pipe can wait for a full buffer, which
 would hide learning-curve lines while a child sleeps. Line-oriented reads return
 as soon as a newline arrives, and the 8,192-character cap bounds a single read.
-The stream capture reassembles split lines and keeps only the diagnostic tail.
+The stream capture assembles one logical line at a time without quadratic string
+copying and keeps only the diagnostic tail. A line longer than 1,048,576
+characters is discarded whole, including its suffix, rather than being parsed.
 
 ### Wall-clock timeout
 
-The monitor records `time.monotonic()` immediately before `Popen` and checks the
-remaining budget on every loop. When elapsed time reaches `wall_timeout_s`, it
-sets `terminal = "timeout"` and kills the process group. Wait time is capped by
-the remaining budget, not by a full poll interval, so overshoot is small. The
-timeout includes interpreter startup, imports, and all experiment work.
+The main thread records `time.monotonic()` immediately before `Popen` and checks
+the remaining budget on every supervised poll loop. When elapsed time reaches
+`wall_timeout_s`, it sets `terminal = "timeout"`, kills the process group, and
+reaps the child with a bounded grace wait. Wait time is capped by the remaining
+budget, not by a full poll interval, so overshoot is small. The timeout includes
+interpreter startup, imports, and all experiment work.
 
 ### Soft memory cap
 
-The monitor polls `/proc/<pid>/status` every 20 ms by default, parses `VmRSS`,
-and records the maximum observed value. If current RSS exceeds `memory_cap_mb`,
-it sets `terminal = "oom"` and kills the process group. The cap is soft: a
-process can spike between polls. `peak_rss_mb` shows how close the run came and
-is `None` on platforms without procfs support.
+The main thread polls `/proc/<pid>/status` every 20 ms by default, parses
+`VmRSS`, and records the maximum observed value. If current RSS exceeds
+`memory_cap_mb`, it sets `terminal = "oom"`, kills the process group, and reaps
+the child. The cap is soft: a process can spike between polls. `peak_rss_mb`
+shows how close the run came and is `None` on platforms without procfs support.
 
-On such platforms the monitor logs one warning and disables the memory check;
-the wall-clock timeout stays active. The process inspected is the direct child,
-so memory held by grandchildren is not included. Linux documents `VmRSS` itself
-as an approximation, so this is a sampling signal, not an accounting-grade
-measurement.
+On such platforms the supervisor logs one warning and disables the memory check;
+the wall-clock timeout stays active. If `available()` or `read_mb()` raises, one
+warning is logged and memory polling is disabled for the rest of that run. The
+process inspected is the direct child, so memory held by grandchildren is not
+included. Linux documents `VmRSS` itself as an approximation, so this is a
+sampling signal, not an accounting-grade measurement.
 
 ### Kill path
 
 On POSIX the child is started with `start_new_session=True`, making it the leader
-of a new process group and session. The monitor calls
+of a new process group and session. The supervisor calls
 `os.killpg(proc.pid, signal.SIGKILL)`, which terminates the direct child and its
 descendants that remain in that group. Non-POSIX platforms fall back to
-`proc.kill()`. A descendant that deliberately calls `setsid()` escapes this
-group; that is outside the shipped contract and is one reason a real deployment
-should add a container or cgroup boundary.
+`proc.kill()`. Cleanup runs in a `finally` block, so an interrupt or parent-side
+exception also kills and reaps the child before re-raising. After a normal exit
+one best-effort group kill removes descendants that inherited the pipes and
+would otherwise keep a reader blocked. A descendant that deliberately calls
+`setsid()` escapes this group; the runner does not call `TextIOWrapper.close()`
+on a pipe whose reader thread is still blocked, and freezes parser state before
+returning. That boundary is outside the shipped contract and is one reason a
+real deployment should add a container or cgroup boundary.
 
 ## Output parsing
 
 The runner treats stdout as line-delimited JSON but tolerates arbitrary logs.
 Each complete line is stripped and parsed with `json.loads`; empty lines,
-malformed JSON, and non-object JSON are ignored for metrics and remain only in
-the diagnostic tail.
+malformed JSON, non-object JSON, non-finite constants/values, oversized integer
+literals, and excessively deep objects are ignored for metrics and remain only
+in the diagnostic tail. Parsing errors cannot terminate the drain thread.
 
 - `metrics` is the **last** parsed object whose top-level keys are a superset of
   `spec.metric_keys`. Extra metric keys are retained.
@@ -194,13 +207,18 @@ the diagnostic tail.
   object, in order. If no object qualifies, it contains earlier parsed objects
   through the end of the stream. Objects after the final qualifying object are
   not treated as learning-curve points.
-- The intermediate buffer is bounded to 10,000 objects by default. Without that
-  cap, a child printing JSON forever could exhaust the orchestrator's memory even
-  though the output tail is bounded.
+- The intermediate buffer is bounded to 10,000 objects and 8 MiB of serialized
+  JSON text by default (`max_intermediate_metrics` and `max_intermediate_chars`).
+  Oldest entries across both pre-final and post-final buffers are evicted first;
+  without that cap, a child printing JSON forever could exhaust the
+  orchestrator's memory even though the output tail is bounded. The current
+  final metrics object is never evicted.
 - Each stdout/stderr tail is bounded to the last 65,536 characters by default.
   Metrics parsing is independent of the tail bound, so a small tail cannot hide
   a valid final metrics line. A single line over 1,048,576 characters is
-  truncated before parsing and will not qualify as a metrics blob.
+  discarded whole at the newline or EOF and cannot qualify as a metrics blob.
+- Parser state is protected by a lock and frozen after the bounded reader join,
+  so a still-running escaped-descendant reader cannot mutate returned results.
 
 The mock experiment prints one JSON object every 30 steps with `step`,
 `train_loss`, and `val_loss`, then a final blob. Intermediate objects do not need
@@ -240,16 +258,19 @@ dimensions (128 train, 64 validation), draws true weights and noise with
 `np.random.default_rng(seed)`, and runs gradient descent with weight decay plus
 an L1 proximal soft-threshold controlled by `sparsity`. This mimics the shape of
 a training loop without training a model: a loss curve, a final validation loss,
-a perplexity computed as `exp(val_loss)` (capped at 50 for safety), and a count
-of non-zero weights.
+a perplexity capped at `50.0` (computed only below `log(50)` and set to the cap
+at or above it), and a count of non-zero weights. Non-finite losses raise an
+`experiment error` on stderr with exit code 1 instead of emitting non-finite
+JSON; unreadable, non-UTF-8, oversized-integer, or deeply nested configs raise a
+clean `config error` with exit code 2.
 
 Defaults are `steps=120`, `learning_rate=0.08`, `sparsity=0.0`,
 `weight_decay=0.01`, `log_every=30`. The runner injects `config["__seed"]`;
-standalone runs default the seed to `0`. Output lines are sorted JSON and
-flushed immediately, so a timeout or OOM still leaves the already-emitted
-learning curve available to the parser. `OPENBLAS_NUM_THREADS` and
-`OMP_NUM_THREADS` are defaulted to `1` before NumPy import to keep the tiny
-matrix operations cheap and repeatable.
+standalone runs default the seed to `0`. Each learning-curve record is emitted
+and flushed from inside the simulation loop, so even when simulation itself is
+killed by timeout or OOM the already-emitted records are available to the
+parser. `OPENBLAS_NUM_THREADS` and `OMP_NUM_THREADS` are defaulted to `1` before
+NumPy import to keep the tiny matrix operations cheap and repeatable.
 
 Test-only knobs:
 
@@ -318,7 +339,7 @@ Measured locally with Python 3.14.10 on Linux x86-64, using pinned
 `numpy==2.4.6` and `mypy==2.4.1`:
 
 - `./verify.sh`: `mypy --strict --explicit-package-bases code` reports no issues
-  in 6 source files; **18/18 tests pass**; two `--seed 7` demo runs compare
+  in 6 source files; **33/33 tests pass**; two `--seed 7` demo runs compare
   byte-identical.
 - Seed 7 success run (`steps=120`, `log_every=30`): terminal `ok`, exit `0`,
   wall `0.094 s`, peak observed RSS `36.24 MB`, 4 intermediate metric objects,
@@ -347,8 +368,9 @@ are recorded only to show that the limits trip as intended.
   network. There is no cgroup, seccomp filter, namespace, or dropped privilege.
   Use a container or OS sandbox before executing truly untrusted code.
 - **Process-group kill only.** Descendants that leave the child's process group
-  with `setsid()` survive. The runner also does not enumerate arbitrary
-  grandchildren for memory accounting.
+  with `setsid()` survive; the runner returns without hanging by freezing parser
+  state and leaving any blocked daemon reader alone. The runner also does not
+  enumerate arbitrary grandchildren for memory accounting.
 - **Soft memory cap.** RSS is sampled every poll interval, so a fast spike between
   samples can exceed the cap and return below it. `peak_rss_mb` is the maximum
   sample, not a high-water mark read from the kernel.
@@ -356,8 +378,13 @@ are recorded only to show that the limits trip as intended.
   memory polling; the wall-clock timeout still applies. `VmRSS` is documented by
   Linux as inaccurate.
 - **Bounded diagnostics.** Tails are the last 65,536 characters, intermediate
-  metrics are capped at 10,000 objects, and a single line over 1 MiB is truncated
-  before parsing. Increase the constructor limits if a known workload needs more.
+  metrics are capped at 10,000 objects and 8 MiB of serialized JSON, and a single
+  line over 1 MiB is discarded before parsing. Increase the constructor limits if
+  a known workload needs more.
+- **Ablation inputs are validated before dispatch.** `__seed` is reserved,
+  non-finite values are rejected by `AblationRunner`, duplicate values and
+  duplicate derived `spec_id` strings (for example `1` and `"1"`) are rejected,
+  and generators are materialized once.
 - **Missing metrics are not a terminal state.** A zero-exit script that prints no
   qualifying object returns `ok` with empty metrics; the evaluator must reject it.
   The published terminal enum has no "missing metrics" member.

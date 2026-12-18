@@ -70,10 +70,12 @@ METRIC: unsupported_claim_rate
 BASELINE: paper-2024
 ```
 
-`CLAIM`, `VARIABLES`, and `METRIC` are required and non-empty. `BASELINE` is
-optional and becomes `None` when absent or empty. Variables are split on commas
-or semicolons, trimmed, and de-duplicated in first-seen order. A repeated tag
-is an error, not a silent overwrite.
+`CLAIM`, `VARIABLES`, and `METRIC` are required and non-empty. `CLAIM` must
+contain at least one Unicode alphanumeric token (punctuation-only claims are a
+`HypothesisParseError`), and a non-string sampler response is also a parse
+failure. `BASELINE` is optional and becomes `None` when absent or empty.
+Variables are split on commas or semicolons, trimmed, and de-duplicated in
+first-seen order. A repeated tag is an error, not a silent overwrite.
 
 | Field | Meaning |
 | --- | --- |
@@ -90,7 +92,13 @@ is an error, not a silent overwrite.
 `HypothesisGenerator.last_report` is a `GenerationReport` with draft, parse,
 duplicate, and acceptance counts. It satisfies
 `parsed == accepted + duplicates_rejected` and
-`drafts == parsed + parse_failures`.
+`drafts == parsed + parse_failures`. `last_report` is reset to `None` at the
+start of every run, so a failed run cannot expose a previous report. Malformed
+sampler responses are counted as parse failures; an exception raised by the
+sampler/provider itself propagates rather than being swallowed. Integer and
+numeric config fields reject booleans, and `embed(dimensions)` and
+`specificity_score(..., target)` apply the same non-boolean positive-integer
+checks. `testability_score` strips metric/baseline whitespace before scoring.
 
 ## Design decisions
 
@@ -104,7 +112,8 @@ dividing by zero.
 
 `MockLLM` maps the six default temperatures to six half-open bands using
 boundaries `(0.3, 0.5, 0.7, 0.9, 1.1)`. Each table key holds one or more
-scripted responses; `seed % len(responses)` selects the variant. Temperatures
+scripted responses; every variant must be a non-empty, non-whitespace string and
+`seed % len(responses)` selects the variant. Temperatures
 below `0.2` return the prompt itself (the spec's parrot behaviour), temperatures
 above `1.2` return an untagged off-topic draft, and an unscripted prompt returns
 a fixed untagged fallback. The fallback is deliberately parseable as nothing:
@@ -112,9 +121,9 @@ the generator counts it as a parse failure and continues.
 
 ### Novelty filter
 
-Text is lowercased and tokenised into alphanumeric unigrams. Each token's
-8-byte BLAKE2b digest selects one of 256 buckets; the count vector is
-unit-normalised. `cosine_distance` is `1 - cosine similarity`, clamped to
+Text is lowercased and tokenised into Unicode alphanumeric unigrams (underscores
+are separators), matching the convention in lesson 51. Each token's 8-byte
+BLAKE2b digest selects one of 256 buckets; the count vector is unit-normalised. `cosine_distance` is `1 - cosine similarity`, clamped to
 `[0, 1]`, and a zero vector has distance `1.0`. BLAKE2b is used instead of
 Python's built-in `hash()` because the latter is salted per process and would
 break reproducibility across interpreter runs. A power-of-two bucket count
@@ -196,7 +205,7 @@ schedule and the seeded demo fixture:
 Drafts: 6 | parsed: 6 | duplicates rejected: 1 | parse failures: 0 | accepted: 5
 ```
 
-- `./verify.sh`: 16/16 tests pass; the two `--seed 7` CLI runs compare
+- `./verify.sh`: 24/24 tests pass; the two `--seed 7` CLI runs compare
   byte-for-byte identical.
 - Seed `7`: 5 accepted, 1 duplicate rejected, 0 parse failures; rank scores
   range from `0.535` to `1.000`. The intended duplicate pair has cosine distance

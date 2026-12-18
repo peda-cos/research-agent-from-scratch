@@ -11,6 +11,8 @@ import argparse
 import asyncio
 import json
 import math
+import os
+import tempfile
 from collections import deque
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -56,7 +58,10 @@ def _require_finite_number(
 ) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise SchedulerError(f"{name} must be a number")
-    number = float(value)
+    try:
+        number = float(value)
+    except (OverflowError, ValueError) as exc:
+        raise SchedulerError(f"{name} must be finite") from exc
     if not math.isfinite(number):
         raise SchedulerError(f"{name} must be finite")
     if minimum is not None and number < minimum:
@@ -488,8 +493,6 @@ class IterationScheduler:
                 for task, (hypothesis, _) in ordered:
                     del tasks[task]
                     in_flight[hypothesis.branch] -= 1
-
-                for task, (hypothesis, _) in ordered:
                     failed = False
                     try:
                         result = task.result()
@@ -710,12 +713,17 @@ def make_deterministic_runner(
             f"hypothesis {hypothesis.id} delay_ms",
             minimum=0.0,
         )
+        generation = _require_int(
+            hypothesis.payload.get("generation", 0),
+            f"hypothesis {hypothesis.id} generation",
+            minimum=0,
+        )
         await asyncio.sleep(delay_ms / 1000.0)
         return Result(
             hypothesis_id=hypothesis.id,
             branch=hypothesis.branch,
             reward=reward,
-            payload={"delay_ms": delay_ms},
+            payload={"delay_ms": delay_ms, "generation": generation},
         )
 
     return run
@@ -835,10 +843,26 @@ def report_to_dict(report: ScheduleReport) -> dict[str, object]:
 
 def write_json(path: Path, payload: Mapping[str, object]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    text = json.dumps(
-        payload, sort_keys=True, indent=2, allow_nan=False
+    text = (
+        json.dumps(payload, sort_keys=True, indent=2, allow_nan=False) + "\n"
     )
-    path.write_text(text + "\n", encoding="utf-8")
+    fd, temp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.tmp-",
+        dir=path.parent,
+    )
+    temp_path = Path(temp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_path, path)
+    except BaseException:
+        try:
+            temp_path.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def build_demo_scheduler(

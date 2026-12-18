@@ -6,6 +6,7 @@ import unittest
 from collections.abc import Sequence
 from contextlib import redirect_stdout
 from typing import cast
+from unittest import mock
 
 from code.main import (
     HIGHER,
@@ -418,6 +419,81 @@ class VerdictPathTests(unittest.TestCase):
         self.assertEqual([result.spec_id for result in baselines], baseline_ids)
         self.assertEqual([result.metrics for result in candidates], candidate_metrics)
         self.assertEqual([result.metrics for result in baselines], baseline_metrics)
+
+
+class HardeningTests(unittest.TestCase):
+    def test_large_means_do_not_overflow(self) -> None:
+        spec = MetricSpec("accuracy", direction=HIGHER)
+        baseline = run_values([1e308, 1e308], prefix="baseline", metric="accuracy")
+        candidate = run_values(
+            [1e308, 1e308], prefix="candidate", metric="accuracy"
+        )
+        verdict = Evaluator().evaluate(1, spec, candidate, baseline)
+        self.assertEqual(verdict.verdict, "noise")
+        self.assertEqual(verdict.candidate_mean, 1e308)
+        self.assertEqual(verdict.baseline_mean, 1e308)
+
+        extreme = run_values(
+            [1e308, 1e308], prefix="candidate-extreme", metric="accuracy"
+        )
+        opposite = run_values(
+            [-1e308, -1e308], prefix="baseline-extreme", metric="accuracy"
+        )
+        extreme_verdict = Evaluator().evaluate(2, spec, extreme, opposite)
+        self.assertEqual(extreme_verdict.verdict, "failed")
+
+    def test_tiny_differences_keep_finite_t_and_nonzero_p(self) -> None:
+        t_stat, p_value = paired_t_test(
+            [2e-200, 4e-200], [0.0, 0.0]
+        )
+        self.assertIsNotNone(t_stat)
+        self.assertIsNotNone(p_value)
+        assert t_stat is not None
+        assert p_value is not None
+        self.assertTrue(math.isfinite(t_stat))
+        self.assertTrue(math.isfinite(p_value))
+        self.assertGreater(p_value, 0.0)
+        self.assertAlmostEqual(t_stat, 3.0, places=12)
+        self.assertAlmostEqual(p_value, 0.2048327646991332, places=10)
+
+    def test_equal_non_dyadic_differences_are_degenerate(self) -> None:
+        t_stat, p_value = paired_t_test([0.2, 0.2, 0.2], [0.1, 0.1, 0.1])
+        self.assertEqual(t_stat, math.inf)
+        self.assertEqual(p_value, 0.0)
+
+    def test_zero_improvement_is_noise_at_zero_thresholds(self) -> None:
+        spec = MetricSpec("accuracy", direction=HIGHER)
+        candidates = run_values([1.0, 1.0], prefix="candidate", metric="accuracy")
+        baselines = run_values([1.0, 1.0], prefix="baseline", metric="accuracy")
+        verdict = Evaluator(
+            significance_threshold=1.0,
+            improvement_threshold=0.0,
+        ).evaluate(1, spec, candidates, baselines)
+        self.assertEqual(verdict.verdict, "noise")
+        self.assertEqual(verdict.improvement, 0.0)
+        self.assertNotIn("exceeds", verdict.rationale)
+
+    def test_relative_improvement_rejects_unknown_direction(self) -> None:
+        with self.assertRaises(ValueError):
+            relative_improvement(
+                2.0,
+                1.0,
+                cast(Direction, cast(object, "sideways")),
+            )
+
+    def test_huge_df_p_value_is_accurate_and_nonzero(self) -> None:
+        p_value = two_sided_p(1.0, 1e16)
+        self.assertTrue(math.isfinite(p_value))
+        self.assertGreater(p_value, 0.0)
+        self.assertLess(p_value, 1.0)
+        self.assertAlmostEqual(p_value, 0.31731050786291415, places=8)
+
+    def test_non_finite_beta_evaluation_raises_instead_of_clamping(self) -> None:
+        with mock.patch(
+            "code.main._beta_continued_fraction", return_value=float("nan")
+        ):
+            with self.assertRaises(RuntimeError):
+                regularized_incomplete_beta(2.0, 3.0, 0.5)
 
 
 class DemoTests(unittest.TestCase):

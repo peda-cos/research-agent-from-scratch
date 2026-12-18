@@ -742,18 +742,27 @@ def _first_string_list(
     arxiv_record: Mapping[str, object] | None,
     s2_record: Mapping[str, object] | None,
 ) -> list[str]:
+    present = False
     for record in (arxiv_record, s2_record):
-        if record is not None:
+        if record is not None and field in record:
+            present = True
             values = _string_list(record, field, paper_id)
             if values:
                 return values
+    if not present:
+        raise ValueError(f"record {paper_id!r}: missing {field}")
     return []
 
 
 def _records_by_id(records: Iterable[Mapping[str, object]]) -> dict[str, Mapping[str, object]]:
     indexed: dict[str, Mapping[str, object]] = {}
     for record in records:
-        indexed[_record_id(record)] = record
+        if not isinstance(record, Mapping):
+            raise ValueError("record must be a mapping")
+        paper_id = _record_id(record)
+        if paper_id in indexed:
+            raise ValueError(f"duplicate record id: {paper_id!r}")
+        indexed[paper_id] = record
     return indexed
 
 
@@ -786,25 +795,41 @@ def tokenize(text: str) -> list[str]:
     return re.findall(r"[^\W_]+", text.lower())
 
 
+def _finite_number(value: object, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a number")
+    try:
+        number = float(value)
+    except (OverflowError, ValueError) as exc:
+        raise ValueError(f"{name} must be finite") from exc
+    if not math.isfinite(number):
+        raise ValueError(f"{name} must be finite")
+    return number
+
+
 class BM25Index:
     """Okapi BM25 over paper abstracts using plain dictionaries."""
 
     def __init__(
         self, papers: Iterable[Paper], k1: float = 1.5, b: float = 0.75
     ) -> None:
-        if not math.isfinite(k1) or k1 < 0:
+        k1_value = _finite_number(k1, "k1")
+        if k1_value < 0:
             raise ValueError("k1 must be finite and non-negative")
-        if not math.isfinite(b) or not 0.0 <= b <= 1.0:
+        b_value = _finite_number(b, "b")
+        if not 0.0 <= b_value <= 1.0:
             raise ValueError("b must be finite and between 0 and 1")
 
-        self.k1 = k1
-        self.b = b
+        self.k1 = k1_value
+        self.b = b_value
         self.n_docs = 0
         self.doc_freq: dict[str, int] = {}
         self.postings: dict[str, list[tuple[str, int]]] = {}
         self.doc_lengths: dict[str, int] = {}
 
         for paper in papers:
+            if paper.id in self.doc_lengths:
+                raise ValueError(f"duplicate paper id: {paper.id!r}")
             tokens = tokenize(paper.abstract)
             self.n_docs += 1
             self.doc_lengths[paper.id] = len(tokens)
@@ -858,9 +883,13 @@ class CitationGraph:
                     self._backward[paper.id].add(citation)
                     self._forward[citation].add(paper.id)
 
-    def expand(self, seed_ids: Iterable[str], max_hops: int) -> dict[str, int]:
-        if max_hops < 0:
-            raise ValueError("max_hops must be non-negative")
+    def expand(self, seed_ids: Iterable[str], max_hops: int = 2) -> dict[str, int]:
+        if (
+            isinstance(max_hops, bool)
+            or not isinstance(max_hops, int)
+            or not 0 <= max_hops <= 2
+        ):
+            raise ValueError("max_hops must be an integer between 0 and 2")
 
         distances: dict[str, int] = {}
         for paper_id in sorted(set(seed_ids)):
@@ -897,9 +926,11 @@ class RetrievalConfig:
     w_recency: float = 0.2
 
     def __post_init__(self) -> None:
-        if not math.isfinite(self.k1) or self.k1 < 0:
+        k1_value = _finite_number(self.k1, "k1")
+        if k1_value < 0:
             raise ValueError("k1 must be finite and non-negative")
-        if not math.isfinite(self.b) or not 0.0 <= self.b <= 1.0:
+        b_value = _finite_number(self.b, "b")
+        if not 0.0 <= b_value <= 1.0:
             raise ValueError("b must be finite and between 0 and 1")
         if isinstance(self.max_hops, bool) or not isinstance(self.max_hops, int):
             raise ValueError("max_hops must be an integer between 0 and 2")
@@ -908,8 +939,11 @@ class RetrievalConfig:
         if isinstance(self.seed_k, bool) or not isinstance(self.seed_k, int) or self.seed_k < 1:
             raise ValueError("seed_k must be a positive integer")
 
-        weights = (self.w_bm25, self.w_graph, self.w_recency)
-        if any(not math.isfinite(weight) or weight < 0 for weight in weights):
+        weights = tuple(
+            _finite_number(weight, "weight")
+            for weight in (self.w_bm25, self.w_graph, self.w_recency)
+        )
+        if any(weight < 0 for weight in weights):
             raise ValueError("weights must be finite and non-negative")
         if math.fsum(weights) <= 0:
             raise ValueError("weights must have a positive sum")

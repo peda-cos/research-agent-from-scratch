@@ -66,7 +66,7 @@ _TAG_RE = re.compile(
     re.IGNORECASE | re.MULTILINE,
 )
 _VARIABLE_SPLIT_RE = re.compile(r"[,;]")
-_TOKEN_RE = re.compile(r"[a-z0-9]+")
+_TOKEN_RE = re.compile(r"[^\W_]+")
 
 
 def parse_response(response: str) -> ParsedDraft:
@@ -77,6 +77,8 @@ def parse_response(response: str) -> ParsedDraft:
     Lines that do not start with a recognised tag are ignored.
     """
 
+    if not isinstance(response, str):
+        raise HypothesisParseError("response must be a string")
     tags: dict[str, str] = {}
     for match in _TAG_RE.finditer(response):
         name = match.group(1).upper()
@@ -91,6 +93,8 @@ def parse_response(response: str) -> ParsedDraft:
 
     if not claim:
         raise HypothesisParseError("missing or empty CLAIM tag")
+    if not tokenize(claim):
+        raise HypothesisParseError("CLAIM contains no tokens")
     if not variables_raw:
         raise HypothesisParseError("missing or empty VARIABLES tag")
     if not metric:
@@ -125,8 +129,12 @@ def embed(text: str, dimensions: int = 256) -> tuple[float, ...]:
     salted per process.  An empty token stream produces an all-zero vector.
     """
 
-    if dimensions < 1:
-        raise ValueError("dimensions must be at least 1")
+    if (
+        isinstance(dimensions, bool)
+        or not isinstance(dimensions, int)
+        or dimensions < 1
+    ):
+        raise ValueError("dimensions must be an integer of at least 1")
 
     vector = [0.0] * dimensions
     for token in tokenize(text):
@@ -189,13 +197,23 @@ class GeneratorConfig:
     embedding_dimensions: int = 256
 
     def __post_init__(self) -> None:
-        if not isinstance(self.n_passes, int) or self.n_passes < 1:
+        if (
+            isinstance(self.n_passes, bool)
+            or not isinstance(self.n_passes, int)
+            or self.n_passes < 1
+        ):
             raise ValueError("n_passes must be an integer of at least 1")
 
         for name in ("t_min", "t_max", "novelty_threshold",
                      "w_novelty", "w_specificity", "w_testability"):
             value = getattr(self, name)
-            if not math.isfinite(value):
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ValueError(f"{name} must be a number")
+            try:
+                number = float(value)
+            except (OverflowError, ValueError) as exc:
+                raise ValueError(f"{name} must be finite") from exc
+            if not math.isfinite(number):
                 raise ValueError(f"{name} must be finite")
         if self.t_min < 0.0:
             raise ValueError("t_min must be non-negative")
@@ -210,9 +228,17 @@ class GeneratorConfig:
         if not any(weight > 0.0 for weight in weights):
             raise ValueError("at least one rank weight must be positive")
 
-        if not isinstance(self.specificity_target, int) or self.specificity_target < 1:
+        if (
+            isinstance(self.specificity_target, bool)
+            or not isinstance(self.specificity_target, int)
+            or self.specificity_target < 1
+        ):
             raise ValueError("specificity_target must be an integer of at least 1")
-        if not isinstance(self.embedding_dimensions, int) or self.embedding_dimensions < 1:
+        if (
+            isinstance(self.embedding_dimensions, bool)
+            or not isinstance(self.embedding_dimensions, int)
+            or self.embedding_dimensions < 1
+        ):
             raise ValueError("embedding_dimensions must be an integer of at least 1")
 
     def schedule(self) -> tuple[float, ...]:
@@ -249,8 +275,18 @@ class MockLLM:
     ) -> None:
         self._responses: dict[tuple[str, int], tuple[str, ...]] = {}
         for key, value in responses.items():
-            variants = (value,) if isinstance(value, str) else tuple(value)
-            if not variants or not all(isinstance(item, str) for item in variants):
+            if isinstance(value, str):
+                variants = (value,)
+            else:
+                try:
+                    variants = tuple(value)
+                except TypeError as exc:
+                    raise ValueError(
+                        f"responses for {key!r} must be non-empty strings"
+                    ) from exc
+            if not variants or not all(
+                isinstance(item, str) and item.strip() for item in variants
+            ):
                 raise ValueError(f"responses for {key!r} must be non-empty strings")
             self._responses[key] = variants
 
@@ -394,17 +430,19 @@ def demo_table() -> dict[tuple[str, int], tuple[str, ...]]:
 def specificity_score(variables: Sequence[str], target: int) -> float:
     """Score the count of unique concrete variables against a target count."""
 
-    if target < 1:
-        raise ValueError("target must be at least 1")
+    if isinstance(target, bool) or not isinstance(target, int) or target < 1:
+        raise ValueError("target must be an integer of at least 1")
     return min(len(set(variables)) / target, 1.0)
 
 
 def testability_score(metric: str, baseline_ref: str | None) -> float:
     """Reward a measurable metric and, even more, an explicit comparison baseline."""
 
-    if metric and baseline_ref:
+    clean_metric = metric.strip() if isinstance(metric, str) else ""
+    clean_baseline = baseline_ref.strip() if isinstance(baseline_ref, str) else ""
+    if clean_metric and clean_baseline:
         return 1.0
-    if metric:
+    if clean_metric:
         return 0.5
     return 0.0
 
@@ -439,15 +477,16 @@ class HypothesisGenerator:
         llm: LLM | None = None,
         seed: int = 7,
     ) -> None:
-        self.config = config or GeneratorConfig()
-        self.llm = llm or MockLLM(demo_table())
+        self.config = config if config is not None else GeneratorConfig()
+        self.llm = llm if llm is not None else MockLLM(demo_table())
         self.seed = seed
         self.last_report: GenerationReport | None = None
 
     def run(self, seed_prompt: str) -> list[Hypothesis]:
         """Generate, filter, and rank a fresh hypothesis queue."""
 
-        if not seed_prompt.strip():
+        self.last_report = None
+        if not isinstance(seed_prompt, str) or not seed_prompt.strip():
             raise ValueError("seed_prompt must not be empty")
 
         temperatures = self.config.schedule()
@@ -457,10 +496,9 @@ class HypothesisGenerator:
         duplicates_rejected = 0
 
         for pass_index, temperature in enumerate(temperatures, start=1):
+            response = self.llm.sample(seed_prompt, temperature, self.seed)
             try:
-                draft = parse_response(
-                    self.llm.sample(seed_prompt, temperature, self.seed)
-                )
+                draft = parse_response(response)
             except HypothesisParseError:
                 parse_failures += 1
                 continue

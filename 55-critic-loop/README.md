@@ -69,7 +69,7 @@ Paper(title, abstract, sections, originality_tag="medium")
 Section(id, title, body="", figure_refs=(), citation_refs=())
 ```
 
-`Section.id` and `Section.title` are the two targets a suggestion can name. `figure_refs` and `citation_refs` are tuples of symbolic references, not bibliography entries. `originality_tag` is one of `low`, `medium`, or `high` for scoring purposes; unknown tags score zero for novelty.
+`Section.id` and `Section.title` are the two targets a suggestion can name. One shared resolver checks the exact section id first and then the normalized title, so critic scoring and reviser targeting agree. Empty or duplicate section ids raise typed `CritiqueError`, `RevisionError`, or `CriticLoopError` before any edit is routed; the critic also rejects a paper with zero sections. `figure_refs` and `citation_refs` are tuples of symbolic references, not bibliography entries. `originality_tag` is one of `low`, `medium`, or `high` for scoring purposes; unknown tags score zero for novelty.
 
 ### The critique
 
@@ -78,7 +78,7 @@ Suggestion(dimension, target, edit)
 Critique(scores, suggestions, round, reason)
 ```
 
-`scores` must contain exactly the five keys `clarity`, `novelty`, `evidence`, `methodology`, and `related_work`, each a finite number in `[0, 10]`. Missing or extra dimensions, out-of-range values, a round below one, an empty reason, or an empty suggestion target/edit raise `CritiqueError`. Scores are copied into an immutable mapping. Suggestions are copied into a tuple.
+`scores` must contain exactly the five keys `clarity`, `novelty`, `evidence`, `methodology`, and `related_work`, each a finite number in `[0, 10]`. Missing or extra dimensions, out-of-range values, a non-integer or boolean round below one, an empty reason, or an empty suggestion target/edit raise `CritiqueError`. Scores are copied into an immutable mapping. Suggestions are copied into a tuple.
 
 `Suggestion.target` is a section id or normalized section title. The one exception is novelty, whose target is the literal `metadata:originality_tag`. The deterministic reviser uses these rules:
 
@@ -122,7 +122,7 @@ Round boundary: the harness evaluates the stop rules on the critique at the **st
 
 ### The trace
 
-Each round appends one `TraceEvent` with the round number, the full score vector, the rounded mean, the improvement over the previous round (`None` on round one), the suggestion count, and the verdict. The final `LoopResult` carries the last draft, the trace, and the final verdict. `rounds` is the trace length, `final_scores` is the last score vector, and `converged` is true for `target` and `plateau`.
+Each round appends one `TraceEvent` with the round number, the full score vector, the raw arithmetic mean, the unrounded improvement over the previous round (`None` on round one), the suggestion count, and the verdict. Plateau decisions and serialized trace use those same raw values; only the human-readable table formats to three decimals. The final `LoopResult` carries the last draft, the trace, and the final verdict. `rounds` is the trace length, `final_scores` is the last score vector, and `converged` is true for `target` and `plateau`.
 
 `trace.json` is the downstream interface. The first event is shown; the file contains one event per round:
 
@@ -144,7 +144,7 @@ Each round appends one `TraceEvent` with the round number, the full score vector
 }
 ```
 
-`final-draft.json` contains the paper shape: title, abstract, originality tag, and every section with body, figure references, and citation references. Both files are written with sorted keys, two-space indentation, a trailing newline, and no timestamps or absolute paths, so two runs produce identical bytes.
+`final-draft.json` contains the paper shape: title, abstract, originality tag, and every section with body, figure references, and citation references. Both files are written with sorted keys, two-space indentation, a trailing newline, and no timestamps or absolute paths, so two runs produce identical bytes. `write_json` serializes first, writes and fsyncs a sibling temporary file, then `os.replace`s the target atomically; a failed write leaves the previous target untouched and removes the temporary file. Loop configuration (`target_score`, `plateau_epsilon`, `max_rounds`) rejects non-numeric, boolean, non-finite, and out-of-range values at construction with `CriticLoopError`.
 
 ## Deterministic demo
 
@@ -239,7 +239,7 @@ The demo's score trajectory is the proof of convergence: every dimension is at t
 - **No dimension weights or paired critic.** The capstone's "Going further" extensions are not implemented; the `Critique` shape leaves room for both.
 - **No model or GPU path.** The shipped critic is deterministic. A real provider is an adapter, and its latency, cost, and calibration are outside this module.
 - **No sandbox around inputs.** Drafts are trusted local data; there is no PDF parsing, filesystem ingestion, or untrusted-text boundary.
-- **CLI overwrites two artifact files.** The output directory is not swapped atomically; a crash between the two writes can leave one file newer than the other. The files are small and independently valid JSON.
+- **Two atomic files, not an atomic directory.** Each JSON artifact is replaced atomically, but the directory is not swapped as one unit; a crash between the two writes can leave one file newer than the other. The files are small and independently valid JSON.
 
 ## References
 

@@ -176,9 +176,11 @@ The table is applied in order, with strict inequalities:
 
 1. Any failed terminal or unusable metric → `failed`.
 2. `abs(improvement) < improvement_threshold` → `noise`.
-3. `p_value is None` or `p_value > significance_threshold` → `noise`.
-4. `improvement > 0` → `improved`.
-5. Otherwise → `regressed`.
+3. `improvement == 0` → `noise` (even when the threshold is exactly zero).
+4. `p_value is None` or `p_value > significance_threshold` → `noise`.
+5. `improvement > 0` → `improved`.
+6. `improvement < 0` → `regressed`.
+7. Otherwise → `noise`.
 
 Equality is not "below": an improvement exactly at the threshold can still be
 called, and a p value exactly at the significance threshold is significant.
@@ -201,7 +203,9 @@ no perplexity verdict: candidate run 'exp_failed' ended 'timeout', expected 'ok'
 ## Statistical implementation
 
 For paired values `candidate_i` and `baseline_i`, the evaluator forms
-`d_i = candidate_i - baseline_i` and computes:
+`d_i = candidate_i - baseline_i`. Means use `_scaled_mean` (divide by the
+largest absolute value, sum with `math.fsum`, rescale), and the paired test
+scales finite differences by `max(abs(d_i))` before computing:
 
 ```text
 mean     = sum(d_i) / n
@@ -211,10 +215,13 @@ df       = n - 1
 p_value  = two_sided_p(t_stat, df)
 ```
 
-Sums use `math.fsum`, so the implementation does not lose precision to naive
-accumulation. The published lesson uses NumPy for means and variances; this
-build deliberately uses the standard library instead, keeping the runtime
-dependency-free while preserving the same formulas. No SciPy is used.
+Scaling prevents `OverflowError` on finite large values and avoids squaring
+tiny differences to zero. Sums use `math.fsum`, so the implementation does not
+lose precision to naive accumulation. The published lesson uses NumPy for
+means and variances; this build deliberately uses the standard library instead,
+keeping the runtime dependency-free while preserving the same formulas. No
+SciPy is used. Arithmetic that still produces a non-finite improvement or
+p-value becomes a `failed` verdict instead of escaping.
 
 The two-sided p value is the regularised incomplete beta identity:
 
@@ -224,14 +231,20 @@ I_x(a, b) = B(x; a, b) / B(a, b)
 ```
 
 `regularized_incomplete_beta` evaluates the continued fraction with Lentz's
-method, using `math.lgamma`, `math.log`, and `math.log1p`, a 200-iteration cap,
-`epsilon = 3e-14`, and a minimum denominator of `1e-300`. The direct and
-symmetry branches follow the Numerical Recipes `betai`/`betacf` formulation.
+method, using accurate `log(x)`/`log(y)` front-end logs, paired `x` and `y`
+tails, `math.lgamma` with a stabilized large-argument ratio, a 200-iteration
+cap, `epsilon = 3e-14`, and a minimum denominator of `1e-300`. `two_sided_p`
+computes both tails directly from `r = |t|/sqrt(df)`, so huge degrees of freedom
+do not round `x` to 1 and return p=1 for an ordinary t statistic. A non-finite
+beta evaluation raises `RuntimeError` instead of being silently clamped to 0.
+The direct and symmetry branches follow the Numerical Recipes `betai`/`betacf`
+formulation.
 
 Degenerate cases are explicit. If the paired differences are all equal and
-non-zero, the standard error is zero, so `t_stat = ±inf` and `p_value = 0.0`.
-If every difference is zero, `t_stat = 0.0` and `p_value = 1.0`. With `n < 2`,
-both return values are `None`.
+non-zero, including equal non-dyadic differences such as `0.2 - 0.1`, the
+standard error is zero, so `t_stat = ±inf` and `p_value = 0.0`. If every
+difference is zero, `t_stat = 0.0` and `p_value = 1.0`. With `n < 2`, both return
+values are `None`.
 
 The tests compare the implementation against two published SciPy `ttest_rel`
 reference values and the closed-form df-2 p value; see **Measured results**.
@@ -276,7 +289,7 @@ Measured locally with Python 3.14.10 on Linux x86-64, using pinned
 `mypy==2.4.1`. No NumPy, SciPy, provider, or GPU was used.
 
 - `./verify.sh`: strict mypy reports no issues in **4 source files**;
-  **21/21 tests pass**; two demo runs compare byte-identical; the script prints
+  **28/28 tests pass**; two demo runs compare byte-identical; the script prints
   `Verification passed.`
 - Demo verdicts (displayed values):
 

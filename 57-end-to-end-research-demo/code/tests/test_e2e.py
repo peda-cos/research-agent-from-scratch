@@ -5,16 +5,20 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import struct
 import tempfile
 import unittest
 import zlib
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 from code.main import (
     BestResultError,
     BranchReport,
+    CriticLoopError,
+    DemoError,
     DemoReport,
     Hypothesis,
     NoTriggerError,
@@ -24,6 +28,7 @@ from code.main import (
     ScheduleReport,
     SchedulerError,
     STOP_REASONS,
+    _safe_identifier,
     build_mini_paper,
     main,
     mini_to_full_paper,
@@ -376,6 +381,246 @@ class DemoEndToEndTests(unittest.TestCase):
             with self.assertRaises(SchedulerError):
                 run_demo(tmp, seed=duplicate)
             self.assertFalse((Path(tmp) / "demo-report.json").exists())
+
+
+def _snapshot(root: Path) -> dict[str, bytes]:
+    return {
+        str(path.relative_to(root)): path.read_bytes()
+        for path in sorted(root.rglob("*"))
+        if path.is_file()
+    }
+
+
+class HardeningTests(unittest.TestCase):
+    def test_invalid_payloads_raise_before_creating_output(self) -> None:
+        cases = [
+            {"reward": -0.1, "delay_ms": 0.0, "generation": 0},
+            {"reward": 1.1, "delay_ms": 0.0, "generation": 0},
+            {"reward": 0.5, "delay_ms": -1.0, "generation": 0},
+            {"reward": 0.5, "delay_ms": 0.0, "generation": -1},
+            {"reward": 0.5, "delay_ms": 0.0, "generation": True},
+        ]
+        for payload in cases:
+            with self.subTest(payload=payload):
+                with tempfile.TemporaryDirectory() as tmp:
+                    output = Path(tmp) / "out"
+                    with self.assertRaises(DemoError):
+                        run_demo(output, seed=(Hypothesis("h", "b", payload),))
+                    self.assertFalse(output.exists())
+
+    def test_failed_experiment_trace_aborts_before_output(self) -> None:
+        async def failing_runner(hypothesis: Any) -> Any:
+            raise RuntimeError("boom")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "out"
+            with mock.patch("code.main.run_hypothesis", failing_runner):
+                with self.assertRaisesRegex(DemoError, "failed"):
+                    run_demo(output)
+            self.assertFalse(output.exists())
+
+    def test_main_handles_critic_loop_error_without_traceback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "out"
+            stderr = io.StringIO()
+            with mock.patch(
+                "code.main.run_critic_loop",
+                side_effect=CriticLoopError("critic returned round 2, expected 1"),
+            ):
+                with contextlib.redirect_stderr(stderr):
+                    code = main(["--output", str(output)])
+            self.assertEqual(code, 1)
+            self.assertIn("error:", stderr.getvalue())
+            self.assertNotIn("Traceback", stderr.getvalue())
+            self.assertFalse(output.exists())
+
+    def test_output_path_validation(self) -> None:
+        for value in ("", "   "):
+            with self.subTest(value=value):
+                with self.assertRaises(DemoError):
+                    run_demo(value)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            existing_file = root / "file"
+            existing_file.write_text("x", encoding="utf-8")
+            with self.assertRaises(DemoError):
+                run_demo(existing_file)
+            real = root / "real"
+            real.mkdir()
+            link = root / "link"
+            link.symlink_to(real)
+            with self.assertRaisesRegex(DemoError, "symlink"):
+                run_demo(link)
+            unrelated = root / "unrelated"
+            unrelated.mkdir()
+            (unrelated / "junk.txt").write_text("x", encoding="utf-8")
+            with self.assertRaisesRegex(DemoError, "unexpected entries"):
+                run_demo(unrelated)
+            home = root / "home"
+            home.mkdir()
+            (home / "junk.txt").write_text("x", encoding="utf-8")
+            with mock.patch.dict(os.environ, {"HOME": str(home)}):
+                with self.assertRaisesRegex(DemoError, "unexpected entries"):
+                    run_demo("~")
+            for argument in ("", str(existing_file), str(link), str(unrelated)):
+                with self.subTest(argument=argument):
+                    stderr = io.StringIO()
+                    with contextlib.redirect_stderr(stderr):
+                        code = main(["--output", argument])
+                    self.assertEqual(code, 1)
+                    self.assertIn("error:", stderr.getvalue())
+            with mock.patch.dict(os.environ, {"HOME": str(home)}):
+                stderr = io.StringIO()
+                with contextlib.redirect_stderr(stderr):
+                    code = main(["--output", "~"])
+                self.assertEqual(code, 1)
+                self.assertIn("error:", stderr.getvalue())
+
+    def test_failed_rerun_preserves_previous_complete_output(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            output = root / "out"
+            run_demo(output)
+            before = _snapshot(output)
+
+            with self.assertRaises(PaperValidationError):
+                run_demo(output, writer=_RejectingWriter())
+            self.assertEqual(_snapshot(output), before)
+            self.assertEqual([entry.name for entry in root.iterdir()], ["out"])
+
+            real_replace = os.replace
+
+            def fail_install(
+                source: str | os.PathLike[str],
+                destination: str | os.PathLike[str],
+            ) -> None:
+                if (
+                    Path(destination) == output
+                    and Path(source).name.startswith(f".{output.name}.stage-")
+                ):
+                    raise OSError("install failed")
+                real_replace(source, destination)
+
+            with mock.patch("code.main.os.replace", side_effect=fail_install):
+                with self.assertRaisesRegex(DemoError, "cannot publish"):
+                    run_demo(output)
+            self.assertEqual(_snapshot(output), before)
+            self.assertEqual([entry.name for entry in root.iterdir()], ["out"])
+
+    def test_writer_and_manifest_seams_raise_demo_error(self) -> None:
+        class NoneWriter:
+            def write(self, paper: Any, output_dir: Any) -> None:
+                return None
+
+        class ElsewhereWriter:
+            def write(self, paper: Any, output_dir: Any) -> Any:
+                elsewhere = Path(output_dir).parent / "elsewhere"
+                elsewhere.mkdir(parents=True, exist_ok=True)
+                return elsewhere
+
+        class ManifestWriter:
+            def __init__(self, payload: dict[str, object]) -> None:
+                self._payload = payload
+
+            def write(self, paper: Any, output_dir: Any) -> Any:
+                target = Path(output_dir)
+                target.mkdir(parents=True, exist_ok=True)
+                (target / "manifest.json").write_text(
+                    json.dumps(self._payload), encoding="utf-8"
+                )
+                return target
+
+        class InvalidUtf8Writer:
+            def write(self, paper: Any, output_dir: Any) -> Any:
+                target = Path(output_dir)
+                target.mkdir(parents=True, exist_ok=True)
+                (target / "manifest.json").write_bytes(b"\xff")
+                return target
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for index, writer in enumerate((NoneWriter(), ElsewhereWriter())):
+                with self.subTest(writer=type(writer).__name__):
+                    with self.assertRaises(DemoError):
+                        run_demo(root / f"out-{index}", writer=writer)
+            with self.assertRaises(DemoError):
+                run_demo(root / "out-utf8", writer=InvalidUtf8Writer())
+
+        bad_manifests: list[dict[str, object]] = [
+            {"sections": None, "figures": [{"path": "fig.png"}], "citations": []},
+            {"sections": [{"id": "s"}], "figures": [], "citations": []},
+            {"sections": [{"id": "s"}], "figures": [{"path": "missing.png"}], "citations": []},
+        ]
+        for index, payload in enumerate(bad_manifests):
+            with self.subTest(payload=payload):
+                with tempfile.TemporaryDirectory() as tmp:
+                    with self.assertRaises(DemoError):
+                        run_demo(
+                            Path(tmp) / f"out-{index}",
+                            writer=ManifestWriter(payload),
+                        )
+
+        class EscapingWriter:
+            def write(self, paper: Any, output_dir: Any) -> Any:
+                target = Path(output_dir)
+                target.mkdir(parents=True, exist_ok=True)
+                (target.parent / "outside.png").write_bytes(b"png")
+                (target / "manifest.json").write_text(
+                    json.dumps(
+                        {
+                            "sections": [{"id": "s"}],
+                            "figures": [{"path": "../outside.png"}],
+                            "citations": [],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                return target
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(DemoError, "escapes"):
+                run_demo(Path(tmp) / "out", writer=EscapingWriter())
+
+    def test_non_ascii_and_punctuation_branch_names_produce_valid_ids(self) -> None:
+        self.assertRegex(_safe_identifier("branch-distill"), r"^branch-distill$")
+        self.assertNotEqual(
+            _safe_identifier("!!!"),
+            _safe_identifier("???"),
+        )
+        self.assertRegex(_safe_identifier("!!!"), r"^branch-[0-9a-f]{8}$")
+        with tempfile.TemporaryDirectory() as tmp:
+            report = run_demo(
+                Path(tmp) / "out",
+                seed=(
+                    Hypothesis(
+                        "unicode-1",
+                        "pesquisa ação !!!",
+                        {"reward": 0.85, "delay_ms": 0.0, "generation": 0},
+                    ),
+                ),
+            )
+            figures = report.paper_manifest["figures"]
+            self.assertIsInstance(figures, list)
+            assert isinstance(figures, list)
+            figure_id = figures[0]["id"]
+            self.assertRegex(figure_id, r"^branch-[A-Za-z0-9.-]+$")
+            self.assertNotIn(" ", figure_id)
+
+    def test_demo_report_strips_best_branch_before_membership_check(self) -> None:
+        scheduler_report = _report_with(
+            (_trigger("distill", 0.81),),
+            {"distill": _branch("distill", 0.81)},
+        )
+        critic_result = run_critic_loop(build_mini_paper(_trigger("distill", 0.81)))
+        report = DemoReport(
+            scheduler_report=scheduler_report,
+            best_branch=" distill ",
+            best_reward=0.81,
+            critic_result=critic_result,
+            paper_manifest={},
+            stop_reason="queue_empty",
+        )
+        self.assertEqual(report.best_branch, "distill")
 
 
 if __name__ == "__main__":

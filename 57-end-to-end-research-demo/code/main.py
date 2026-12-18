@@ -13,18 +13,29 @@ from __future__ import annotations
 import argparse
 import asyncio
 import binascii
+import hashlib
 import importlib.util
 import json
 import math
+import os
 import re
+import shutil
 import struct
 import sys
+import tempfile
+import threading
 import zlib
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType, ModuleType
 from typing import Any, cast
+
+try:
+    import fcntl as _fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    _fcntl = cast(Any, None)
 
 _ROOT = Path(__file__).resolve().parents[2]
 
@@ -97,6 +108,7 @@ _CRITIC_LESSON = _load_lesson(
     "_lesson57_critic",
     (
         "CriticLoop",
+        "CriticLoopError",
         "CritiqueError",
         "RevisionError",
         "Paper",
@@ -138,6 +150,9 @@ validate_paper: Any = _require_symbol(_PAPER_LESSON, "validate_paper")
 MockProseGenerator: Any = _require_symbol(_PAPER_LESSON, "MockProseGenerator")
 
 CriticLoop: Any = _require_symbol(_CRITIC_LESSON, "CriticLoop")
+CriticLoopError: type[Exception] = _require_symbol(
+    _CRITIC_LESSON, "CriticLoopError"
+)
 CritiqueError: type[Exception] = _require_symbol(_CRITIC_LESSON, "CritiqueError")
 RevisionError: type[Exception] = _require_symbol(_CRITIC_LESSON, "RevisionError")
 MiniPaper: Any = _require_symbol(_CRITIC_LESSON, "Paper")
@@ -187,6 +202,7 @@ class DemoReport:
             raise DemoError("critic_result must be a LoopResult")
         if not isinstance(self.best_branch, str) or not self.best_branch.strip():
             raise DemoError("best_branch must be non-empty")
+        normalized_branch = self.best_branch.strip()
         if isinstance(self.best_reward, bool) or not isinstance(
             self.best_reward, (int, float)
         ):
@@ -198,12 +214,12 @@ class DemoReport:
             raise DemoError("paper_manifest must be a mapping")
         if self.stop_reason != self.scheduler_report.stop_reason:
             raise DemoError("stop_reason must match the scheduler report")
-        if self.best_branch not in self.scheduler_report.branches:
+        if normalized_branch not in self.scheduler_report.branches:
             raise DemoError(
-                f"best_branch is not in the scheduler report: {self.best_branch}"
+                f"best_branch is not in the scheduler report: {normalized_branch}"
             )
 
-        object.__setattr__(self, "best_branch", self.best_branch.strip())
+        object.__setattr__(self, "best_branch", normalized_branch)
         object.__setattr__(self, "best_reward", reward)
         object.__setattr__(
             self, "paper_manifest", MappingProxyType(dict(self.paper_manifest))
@@ -253,17 +269,23 @@ def _payload_number(
     default: float,
     *,
     minimum: float | None = None,
+    maximum: float | None = None,
 ) -> float:
     """Read a finite numeric payload field, rejecting bools and strings."""
 
     value = payload.get(key, default)
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise DemoError(f"hypothesis payload '{key}' must be a number")
-    number = float(value)
+    try:
+        number = float(value)
+    except (OverflowError, ValueError) as exc:
+        raise DemoError(f"hypothesis payload '{key}' must be finite") from exc
     if not math.isfinite(number):
         raise DemoError(f"hypothesis payload '{key}' must be finite")
     if minimum is not None and number < minimum:
         raise DemoError(f"hypothesis payload '{key}' must be >= {minimum}")
+    if maximum is not None and number > maximum:
+        raise DemoError(f"hypothesis payload '{key}' must be <= {maximum}")
     return number
 
 
@@ -276,6 +298,16 @@ def _payload_int(
     if value < minimum:
         raise DemoError(f"hypothesis payload '{key}' must be >= {minimum}")
     return value
+
+
+def _validate_hypothesis_payload(hypothesis: Any) -> tuple[float, float, int]:
+    if not isinstance(hypothesis, Hypothesis):
+        raise DemoError("hypothesis must be a Hypothesis")
+    payload = hypothesis.payload
+    reward = _payload_number(payload, "reward", 0.5, minimum=0.0, maximum=1.0)
+    delay_ms = _payload_number(payload, "delay_ms", 5.0, minimum=0.0)
+    generation = _payload_int(payload, "generation", 0)
+    return reward, delay_ms, generation
 
 
 def seed_hypotheses() -> tuple[Any, ...]:
@@ -305,8 +337,7 @@ def follow_up_hypothesis(seed: Any) -> Any:
 
     if not isinstance(seed, Hypothesis):
         raise DemoError("seed must be a Hypothesis")
-    reward = _payload_number(seed.payload, "reward", 0.5)
-    delay_ms = _payload_number(seed.payload, "delay_ms", 5.0, minimum=0.0)
+    reward, delay_ms, _ = _validate_hypothesis_payload(seed)
     return Hypothesis(
         f"{seed.id}.f1",
         seed.branch,
@@ -332,14 +363,7 @@ def demo_hypotheses() -> tuple[Any, ...]:
 async def run_hypothesis(hypothesis: Any) -> Any:
     """Deterministic experiment runner: payload reward plus a fixed delay."""
 
-    if not isinstance(hypothesis, Hypothesis):
-        raise DemoError("hypothesis must be a Hypothesis")
-    payload = hypothesis.payload
-    reward = _payload_number(payload, "reward", 0.5)
-    if reward > 1.0:
-        raise DemoError("hypothesis reward must be <= 1")
-    delay_ms = _payload_number(payload, "delay_ms", 5.0, minimum=0.0)
-    generation = _payload_int(payload, "generation", 0)
+    reward, delay_ms, generation = _validate_hypothesis_payload(hypothesis)
     await asyncio.sleep(delay_ms / 1000.0)
     return Result(
         hypothesis_id=hypothesis.id,
@@ -456,10 +480,11 @@ def _safe_identifier(text: str) -> str:
 
     if not isinstance(text, str):
         raise DemoError("identifier source must be a string")
-    identifier = re.sub(r"[^A-Za-z0-9.-]+", "-", text.strip()).strip("-.")
-    if not identifier:
-        raise DemoError("identifier source must contain a letter or digit")
-    return identifier
+    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]*", text):
+        return text
+    slug = re.sub(r"[^A-Za-z0-9.-]+", "-", text.strip()).strip("-.")
+    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:8]
+    return f"{slug}-{digest}" if slug else f"branch-{digest}"
 
 
 def _bib_key(citation_ref: str) -> str:
@@ -514,6 +539,8 @@ def mini_to_full_paper(
 
     figure_id = f"branch-{_safe_identifier(branch)}"
     sections = tuple(draft.sections)
+    if not sections:
+        raise DemoError("draft must contain at least one section")
     target_index = next(
         (
             index
@@ -656,12 +683,12 @@ def _read_json_object(path: Path) -> dict[str, object]:
 
     try:
         text = path.read_text(encoding="utf-8")
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         raise DemoError(f"cannot read {path}: {exc}") from exc
     try:
         value: object = json.loads(text)
-    except json.JSONDecodeError as exc:
-        raise DemoError(f"invalid JSON in {path}: {exc.msg}") from exc
+    except (ValueError, RecursionError) as exc:
+        raise DemoError(f"invalid JSON in {path}: {exc}") from exc
     if not isinstance(value, Mapping):
         raise DemoError(f"{path} must contain a JSON object")
     return cast(dict[str, object], dict(value))
@@ -712,6 +739,195 @@ def report_digest(report: DemoReport) -> dict[str, object]:
     return digest
 
 
+_DEMO_OUTPUT_ENTRIES = frozenset(
+    {"reward-chart.png", "paper", "demo-report.json", "demo-digest.json"}
+)
+_OUTPUT_LOCKS_GUARD = threading.Lock()
+_OUTPUT_LOCKS: dict[Path, threading.Lock] = {}
+
+
+def _normalise_output(output_dir: str | Path) -> Path:
+    if isinstance(output_dir, Path):
+        raw = str(output_dir)
+    elif isinstance(output_dir, str):
+        raw = output_dir
+    else:
+        raise DemoError("output directory must be a path")
+    if not raw.strip():
+        raise DemoError("output directory must be non-empty")
+    trimmed = raw.rstrip("/") if raw != "/" else raw
+    last = trimmed.rsplit("/", 1)[-1]
+    if last in {"", ".", ".."}:
+        raise DemoError(f"invalid output directory: {raw!r}")
+    try:
+        expanded = Path(raw).expanduser()
+        return Path(os.path.abspath(expanded))
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise DemoError(f"invalid output directory {raw!r}: {exc}") from exc
+
+
+def _check_demo_output(output: Path) -> None:
+    try:
+        if output.is_symlink():
+            raise DemoError(f"output path is a symlink: {output}")
+        if not output.exists():
+            return
+        if not output.is_dir():
+            raise DemoError(f"output path is not a directory: {output}")
+        entries = {entry.name for entry in output.iterdir()}
+    except OSError as exc:
+        raise DemoError(f"cannot inspect output directory {output}: {exc}") from exc
+    unexpected = sorted(entries - _DEMO_OUTPUT_ENTRIES)
+    if unexpected:
+        raise DemoError(
+            f"output directory '{output}' contains unexpected entries: "
+            f"{', '.join(unexpected)}"
+        )
+
+
+def _output_thread_lock(output: Path) -> threading.Lock:
+    key = output.parent.resolve()
+    with _OUTPUT_LOCKS_GUARD:
+        return _OUTPUT_LOCKS.setdefault(key, threading.Lock())
+
+
+@contextmanager
+def _commit_lock(output: Path) -> Iterator[None]:
+    with _output_thread_lock(output):
+        if _fcntl is None:
+            yield
+            return
+        fd = os.open(output.parent.resolve(), os.O_RDONLY)
+        try:
+            _fcntl.flock(fd, _fcntl.LOCK_EX)
+            yield
+        finally:
+            _fcntl.flock(fd, _fcntl.LOCK_UN)
+            os.close(fd)
+
+
+def _publish_stage(stage: Path, output: Path) -> None:
+    backup: Path | None = None
+    with _commit_lock(output):
+        _check_demo_output(output)
+        try:
+            if output.exists():
+                backup = Path(
+                    tempfile.mkdtemp(
+                        prefix=f".{output.name}.backup-",
+                        dir=output.parent,
+                    )
+                )
+                os.replace(output, backup)
+            os.replace(stage, output)
+        except BaseException as exc:
+            if backup is not None and backup.exists():
+                if not output.exists():
+                    try:
+                        os.replace(backup, output)
+                    except BaseException as restore_exc:
+                        raise DemoError(
+                            f"failed to restore previous output from {backup}: "
+                            f"{restore_exc}"
+                        ) from restore_exc
+                    backup = None
+                elif not stage.exists():
+                    cleanup_backup = backup
+                    backup = None
+                    try:
+                        shutil.rmtree(cleanup_backup)
+                    except OSError as cleanup_exc:
+                        raise DemoError(
+                            f"output committed but backup {cleanup_backup} "
+                            f"could not be removed: {cleanup_exc}"
+                        ) from cleanup_exc
+                elif backup.is_dir() and not any(backup.iterdir()):
+                    try:
+                        backup.rmdir()
+                    except OSError:
+                        pass
+                    backup = None
+                else:
+                    raise DemoError(
+                        f"could not install new output; previous output is "
+                        f"preserved at {backup}"
+                    ) from exc
+            raise
+        if backup is not None:
+            cleanup_backup = backup
+            backup = None
+            try:
+                shutil.rmtree(cleanup_backup)
+            except OSError as cleanup_exc:
+                raise DemoError(
+                    f"new output committed but backup {cleanup_backup} "
+                    f"could not be removed: {cleanup_exc}"
+                ) from cleanup_exc
+
+
+def _resolve_paper_dir(paper_dir: Any, expected: Path) -> Path:
+    if not isinstance(paper_dir, (str, Path)):
+        raise DemoError("paper writer must return the paper directory path")
+    try:
+        resolved = Path(paper_dir).resolve(strict=True)
+        expected_resolved = expected.resolve(strict=True)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise DemoError(f"invalid paper directory {paper_dir!r}: {exc}") from exc
+    if resolved != expected_resolved or not resolved.is_dir():
+        raise DemoError(
+            f"paper writer wrote to {resolved}, expected {expected_resolved}"
+        )
+    return resolved
+
+
+def _validate_paper_manifest(
+    manifest: Mapping[str, object], paper_dir: Path
+) -> None:
+    sections = manifest.get("sections")
+    figures = manifest.get("figures")
+    citations = manifest.get("citations")
+    if not isinstance(sections, list) or not sections:
+        raise DemoError("paper manifest sections must be a non-empty list")
+    if not isinstance(figures, list) or not figures:
+        raise DemoError("paper manifest figures must be a non-empty list")
+    if not isinstance(citations, list):
+        raise DemoError("paper manifest citations must be a list")
+    try:
+        resolved_dir = paper_dir.resolve(strict=True)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise DemoError(f"invalid paper directory {paper_dir}: {exc}") from exc
+    for index, figure in enumerate(figures):
+        if not isinstance(figure, Mapping):
+            raise DemoError(f"paper manifest figure {index} must be an object")
+        raw_path = figure.get("path")
+        if not isinstance(raw_path, str) or not raw_path:
+            raise DemoError(f"paper manifest figure {index} path must be a string")
+        relative = Path(raw_path)
+        if relative.is_absolute():
+            raise DemoError(
+                f"paper manifest figure {index} path must be relative: {raw_path}"
+            )
+        try:
+            candidate = (resolved_dir / relative).resolve(strict=True)
+            is_file = candidate.is_file()
+        except FileNotFoundError as exc:
+            raise DemoError(
+                f"paper manifest figure {index} file not found: {raw_path}"
+            ) from exc
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise DemoError(
+                f"paper manifest figure {index} path is invalid: {raw_path}"
+            ) from exc
+        if not is_file:
+            raise DemoError(
+                f"paper manifest figure {index} file not found: {raw_path}"
+            )
+        if not candidate.is_relative_to(resolved_dir):
+            raise DemoError(
+                f"paper manifest figure {index} escapes paper directory: {raw_path}"
+            )
+
+
 def run_demo(
     output_dir: str | Path,
     *,
@@ -720,39 +936,91 @@ def run_demo(
 ) -> DemoReport:
     """Run all six stages, write the artifacts, and return the report."""
 
-    hypotheses = tuple(seed) if seed is not None else demo_hypotheses()
+    output = _normalise_output(output_dir)
+    _check_demo_output(output)
+
+    if seed is None:
+        hypotheses = demo_hypotheses()
+    else:
+        try:
+            hypotheses = tuple(seed)
+        except TypeError as exc:
+            raise DemoError("seed must be an iterable of hypotheses") from exc
+    for hypothesis in hypotheses:
+        _validate_hypothesis_payload(hypothesis)
     scheduler_report = _run_scheduler(hypotheses)
+    for event in scheduler_report.events:
+        if event.kind != "result":
+            continue
+        detail = event.detail
+        if isinstance(detail, Mapping) and detail.get("failed") is True:
+            raise DemoError(
+                f"experiment {event.hypothesis_id!r} failed: "
+                f"{detail.get('error', '')}"
+            )
     trigger = pick_best_branch(scheduler_report)
     draft = build_mini_paper(trigger)
     critic_result = run_critic_loop(draft)
 
-    output = Path(output_dir)
-    output.mkdir(parents=True, exist_ok=True)
-    chart = output / "reward-chart.png"
-    write_reward_chart(chart, scheduler_report.paper_triggers, trigger.branch)
-    caption = _chart_caption(scheduler_report.paper_triggers, trigger.branch)
-    full_paper = mini_to_full_paper(
-        critic_result.draft,
-        branch=trigger.branch,
-        mean_reward=trigger.mean_reward,
-        figure_path=chart,
-        figure_caption=caption,
-    )
+    try:
+        output.parent.mkdir(parents=True, exist_ok=True)
+        stage = Path(
+            tempfile.mkdtemp(
+                prefix=f".{output.name}.stage-",
+                dir=output.parent,
+            )
+        )
+    except OSError as exc:
+        raise DemoError(f"cannot create staging directory for {output}: {exc}") from exc
 
-    active_writer = PaperWriter(MockProseGenerator()) if writer is None else writer
-    paper_dir = active_writer.write(full_paper, output / "paper")
-    manifest = _read_json_object(Path(paper_dir) / "manifest.json")
-    demo_report = DemoReport(
-        scheduler_report=scheduler_report,
-        best_branch=trigger.branch,
-        best_reward=trigger.mean_reward,
-        critic_result=critic_result,
-        paper_manifest=manifest,
-        stop_reason=scheduler_report.stop_reason,
-    )
-    write_json(output / "demo-report.json", demo_report.to_dict())
-    write_json(output / "demo-digest.json", report_digest(demo_report))
-    return demo_report
+    try:
+        try:
+            chart = stage / "reward-chart.png"
+            write_reward_chart(
+                chart, scheduler_report.paper_triggers, trigger.branch
+            )
+            caption = _chart_caption(
+                scheduler_report.paper_triggers, trigger.branch
+            )
+            full_paper = mini_to_full_paper(
+                critic_result.draft,
+                branch=trigger.branch,
+                mean_reward=trigger.mean_reward,
+                figure_path=chart,
+                figure_caption=caption,
+            )
+
+            active_writer = (
+                PaperWriter(MockProseGenerator()) if writer is None else writer
+            )
+            paper_dir = active_writer.write(full_paper, stage / "paper")
+            resolved_paper = _resolve_paper_dir(paper_dir, stage / "paper")
+            manifest = _read_json_object(resolved_paper / "manifest.json")
+            _validate_paper_manifest(manifest, resolved_paper)
+            demo_report = DemoReport(
+                scheduler_report=scheduler_report,
+                best_branch=trigger.branch,
+                best_reward=trigger.mean_reward,
+                critic_result=critic_result,
+                paper_manifest=manifest,
+                stop_reason=scheduler_report.stop_reason,
+            )
+            write_json(stage / "demo-report.json", demo_report.to_dict())
+            write_json(stage / "demo-digest.json", report_digest(demo_report))
+        except OSError as exc:
+            raise DemoError(f"cannot stage demo artifacts: {exc}") from exc
+        try:
+            _publish_stage(stage, output)
+        except OSError as exc:
+            raise DemoError(f"cannot publish demo output: {exc}") from exc
+        return demo_report
+    finally:
+        if stage.exists():
+            try:
+                shutil.rmtree(stage)
+            except OSError:
+                if sys.exc_info()[0] is None:
+                    raise
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -776,6 +1044,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         DemoError,
         SchedulerError,
         PaperValidationError,
+        CriticLoopError,
         CritiqueError,
         RevisionError,
     ) as exc:

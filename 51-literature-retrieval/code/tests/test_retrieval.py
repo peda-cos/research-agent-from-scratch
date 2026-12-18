@@ -6,6 +6,7 @@ import unittest
 from collections import Counter
 from collections.abc import Sequence
 from contextlib import redirect_stdout
+from typing import Any, cast
 
 from code.main import (
     ArxivMockClient,
@@ -139,10 +140,6 @@ class CorpusTests(unittest.TestCase):
         self.assertEqual(item.references, ["x2"])
         self.assertEqual(item.citations, ["x3"])
         self.assertEqual(item.source, "arxiv")
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class BM25Tests(unittest.TestCase):
@@ -391,6 +388,77 @@ class EndToEndTests(unittest.TestCase):
         self.assertIn("No papers matched.", output)
 
 
+class HardeningTests(unittest.TestCase):
+    def test_duplicate_record_ids_from_one_client_rejected(self) -> None:
+        duplicate_records: list[dict[str, object]] = [
+            {"id": "p1", "title": "One"},
+            {"id": "p1", "title": "Two"},
+        ]
+        with self.assertRaisesRegex(ValueError, "duplicate record id"):
+            load_corpus(_ListClient(duplicate_records), _ListClient([]))
+
+    def test_non_mapping_record_rejected(self) -> None:
+        bad_records = cast(Any, [42])
+        with self.assertRaises(ValueError):
+            load_corpus(_ListClient(bad_records), _ListClient([]))
+
+    def test_duplicate_paper_id_rejected_by_bm25(self) -> None:
+        with self.assertRaisesRegex(ValueError, "duplicate paper id"):
+            BM25Index([paper("p1", "alpha beta"), paper("p1", "gamma delta")])
+
+    def test_missing_authors_rejected_and_explicit_empty_accepted(self) -> None:
+        missing = [
+            {
+                "id": "p1",
+                "title": "Title",
+                "abstract": "Abstract text",
+                "year": 2020,
+            }
+        ]
+        with self.assertRaisesRegex(ValueError, "missing authors"):
+            load_corpus(_ListClient(missing), _ListClient([]))
+
+        explicit_empty = [dict(missing[0], authors=[])]
+        loaded = load_corpus(_ListClient(explicit_empty), _ListClient([]))
+        self.assertEqual(loaded[0].authors, [])
+
+    def test_bool_and_non_numeric_parameters_rejected(self) -> None:
+        for kwargs in (
+            {"k1": True},
+            {"b": False},
+            {"k1": "1.5"},
+            {"b": cast(Any, None)},
+        ):
+            with self.subTest(kwargs=kwargs):
+                with self.assertRaises(ValueError):
+                    BM25Index([], **cast(Any, kwargs))
+        for kwargs in (
+            {"k1": True},
+            {"b": False},
+            {"w_bm25": True},
+            {"w_graph": cast(Any, None)},
+            {"k1": "1.5"},
+        ):
+            with self.subTest(kwargs=kwargs):
+                with self.assertRaises(ValueError):
+                    RetrievalConfig(**cast(Any, kwargs))
+
+    def test_graph_expand_defaults_to_two_hops_and_rejects_out_of_range(self) -> None:
+        papers = [
+            paper("p1", "a", references=("p2",)),
+            paper("p2", "b", references=("p3",)),
+            paper("p3", "c"),
+            paper("p4", "d", references=("p5",)),
+            paper("p5", "e"),
+        ]
+        graph = CitationGraph(papers)
+        self.assertEqual(graph.expand(["p1"]), {"p1": 0, "p2": 1, "p3": 2})
+        for invalid in (3, -1, True, 1.5):
+            with self.subTest(invalid=invalid):
+                with self.assertRaises(ValueError):
+                    graph.expand(["p1"], cast(Any, invalid))
+
+
 def _run_main(argv: Sequence[str]) -> str:
     stream = io.StringIO()
     with redirect_stdout(stream):
@@ -398,3 +466,7 @@ def _run_main(argv: Sequence[str]) -> str:
     if exit_code != 0:
         raise AssertionError(f"main returned {exit_code}")
     return stream.getvalue()
+
+
+if __name__ == "__main__":
+    unittest.main()

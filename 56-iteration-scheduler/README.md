@@ -89,7 +89,7 @@ flowchart LR
 | `TraceEvent` | One decision with sequence, kind, scores, occupancy, and detail. |
 | `BranchReport`, `ScheduleReport` | Final per-branch state and the complete audit result. |
 | `IterationScheduler` | Owns queues, in-flight tasks, budgets, pruning, fan-out, and the trace. |
-| `make_deterministic_runner` | Async runner reading fixed `reward`/`delay_ms` from the payload. |
+| `make_deterministic_runner` | Async runner reading fixed `reward`/`delay_ms` from the payload and echoing a validated non-negative integer `generation` (default 0). |
 | `make_deterministic_expander` | Two same-branch follow-ups with decaying rewards. |
 | `build_demo_scheduler`, `main` | Three-branch scenario and the CLI/JSON demo. |
 
@@ -130,7 +130,9 @@ ScheduleReport
 reject empty ids. `Result.reward` is finite and bounded to `[0, 1]`; UCB1's
 bounded-support assumption is the reason, and the same scale gives the `0.7`
 paper threshold and `0.2` prune floor a stable meaning. Out-of-range rewards are
-rejected, never clamped.
+rejected, never clamped. Numeric configuration and payload fields reject
+booleans, non-numbers, non-finite values, and integers too large for `float`
+conversion, raising `SchedulerError` instead of an uncaught overflow.
 
 A branch is the research direction; a hypothesis is one trial inside it. UCB
 statistics live in `BranchStats` keyed by branch, not on individual hypotheses.
@@ -210,8 +212,11 @@ zero-reward `Result` whose trace detail has `failed: true` and an error string,
 and it counts toward the experiment budget. A runner that returns a result for
 a different hypothesis or branch is a protocol breach and raises
 `SchedulerError`. A cancellation or other `BaseException` is not swallowed.
-If an unexpected protocol error escapes, the `finally` path cancels and gathers
-remaining tasks before re-raising.
+Completed tasks are removed from the in-flight map one at a time immediately
+before that result is processed. If an unexpected protocol error escapes while
+processing one result, later completed tasks remain tracked and the `finally`
+path cancels and gathers every remaining task before re-raising, so sibling
+exceptions are retrieved and never orphaned.
 
 ## Fan-out: papers and follow-ups
 
@@ -234,8 +239,11 @@ After a branch's statistics are updated:
 The shipped expander produces two decaying follow-ups for any high-yield result:
 ids `<parent>.f1` and `<parent>.f2`, same branch, rewards
 `max(0, parent_reward - 0.1 * index)`, plus `parent` and incremented
-`generation` in the payload. High-yield branches therefore stop producing new
-high-yield generations naturally; the experiment cap remains the hard bound.
+`generation` in the payload. The deterministic runner validates the input
+`generation` and echoes it in its result payload, so a second-generation
+follow-up reports `generation == 2` rather than resetting the lineage.
+High-yield branches therefore stop producing new high-yield generations
+naturally; the experiment cap remains the hard bound.
 
 The paper writer from module 54 is not invoked in-process. The trigger list is
 the interface: `paper_triggers` is available on `ScheduleReport` and is written
@@ -258,8 +266,10 @@ Every scheduling decision appends one immutable `TraceEvent`:
 Each event carries a score snapshot for every branch and the current in-flight
 occupancy. JSON serialization rounds floats to six decimals, uses sorted keys
 and two-space indentation, writes a trailing newline, and rejects non-finite
-numbers. An untried branch's `+inf` UCB appears as `null` in JSON; the field
-stays `null` rather than emitting non-standard `Infinity`.
+numbers. `write_json` writes and fsyncs a sibling temporary file before
+atomically replacing the target; a failed write leaves the previous JSON intact
+and removes the temporary file. An untried branch's `+inf` UCB appears as `null`
+in JSON; the field stays `null` rather than emitting non-standard `Infinity`.
 
 The demo's stdout, final report summary, and trace decision digest are
 deterministic. Raw event interleaving follows real completion timing; `verify.sh`

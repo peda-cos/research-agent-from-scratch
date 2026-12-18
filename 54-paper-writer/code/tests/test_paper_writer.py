@@ -731,5 +731,203 @@ class WriterTests(unittest.TestCase):
             )
 
 
+class HardeningTests(unittest.TestCase):
+    def test_bibtex_escaping_and_case_insensitive_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            paper = _paper(
+                sections=(Section("intro", "Introduction", body="Text."),),
+                bibliography=(
+                    BibEntry("Key", {"title": "Set {A, B", "note": "A } tail"}),
+                ),
+            )
+            PaperWriter().write(paper, root / "out")
+            bib = (root / "out" / "references.bib").read_text(encoding="utf-8")
+            self.assertNotIn(r"\{", bib)
+            self.assertNotIn(r"\}", bib)
+            self.assertEqual(bib.count("{"), bib.count("}"))
+            self.assertIn(r"\textbraceleft{}", bib)
+            self.assertIn(r"\textbraceright{}", bib)
+
+        duplicates = _paper(
+            bibliography=(BibEntry("Key", {}), BibEntry("key", {}))
+        )
+        with self.assertRaisesRegex(PaperValidationError, "duplicate bibliography key"):
+            validate_paper(duplicates)
+        duplicate_field = _paper(
+            bibliography=(BibEntry("key", {"title": "A", "Title": "B"}),)
+        )
+        with self.assertRaisesRegex(PaperValidationError, "duplicate bibliography field"):
+            validate_paper(duplicate_field)
+        reserved = _paper(bibliography=(BibEntry("key", {}, entry_type="Comment"),))
+        with self.assertRaisesRegex(PaperValidationError, "reserved bibliography"):
+            validate_paper(reserved)
+
+    def test_unrelated_file_created_during_generation_is_not_clobbered(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            output = root / "out"
+            output.mkdir()
+
+            class IntrudingGenerator:
+                def generate(self, section: Section) -> str:
+                    (output / "notes.txt").write_text("keep", encoding="utf-8")
+                    return "Generated."
+
+            paper = _paper(
+                sections=(Section("intro", "Introduction", outline="Intro."),)
+            )
+            with self.assertRaisesRegex(PaperValidationError, "unexpected entry"):
+                PaperWriter(IntrudingGenerator()).write(paper, output)
+            self.assertEqual((output / "notes.txt").read_text(encoding="utf-8"), "keep")
+            self.assertFalse((output / "paper.tex").exists())
+            self.assertEqual(
+                [entry for entry in root.iterdir() if entry.name.startswith(".out.")],
+                [],
+            )
+
+    def test_first_rename_failure_leaves_no_backup_or_changed_output(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            output = root / "out"
+            PaperWriter().write(_paper(title="First"), output)
+            first_tex = (output / "paper.tex").read_text(encoding="utf-8")
+            real_replace = os.replace
+            calls = 0
+
+            def failing_replace(
+                source: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+                destination: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+            ) -> None:
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    raise OSError("first rename failed")
+                real_replace(source, destination)
+
+            with mock.patch("code.main.os.replace", side_effect=failing_replace):
+                with self.assertRaisesRegex(OSError, "first rename failed"):
+                    PaperWriter().write(_paper(title="Second"), output)
+            self.assertEqual(
+                (output / "paper.tex").read_text(encoding="utf-8"), first_tex
+            )
+            self.assertEqual(
+                [entry for entry in root.iterdir() if entry.name.startswith(".out.")],
+                [],
+            )
+
+    def test_interrupt_in_swap_restores_previous_output(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            output = root / "out"
+            PaperWriter().write(_paper(title="First"), output)
+            first_tex = (output / "paper.tex").read_text(encoding="utf-8")
+            real_replace = os.replace
+            calls = 0
+
+            def interrupting_replace(
+                source: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+                destination: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+            ) -> None:
+                nonlocal calls
+                calls += 1
+                if calls == 2:
+                    raise KeyboardInterrupt
+                real_replace(source, destination)
+
+            with mock.patch("code.main.os.replace", side_effect=interrupting_replace):
+                with self.assertRaises(KeyboardInterrupt):
+                    PaperWriter().write(_paper(title="Second"), output)
+            self.assertEqual(
+                (output / "paper.tex").read_text(encoding="utf-8"), first_tex
+            )
+            self.assertEqual(
+                [entry for entry in root.iterdir() if entry.name.startswith(".out.")],
+                [],
+            )
+
+    def test_invalid_paper_is_rejected_before_generator_runs(self) -> None:
+        class RecordingGenerator:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def generate(self, section: Section) -> str:
+                self.calls += 1
+                raise AssertionError("generator must not run for invalid paper")
+
+        generator = RecordingGenerator()
+        paper = _paper(
+            sections=(
+                Section("intro", "Introduction", cites=("missing",)),
+            )
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / "out"
+            with self.assertRaises(PaperValidationError):
+                PaperWriter(generator).write(paper, output)
+            self.assertFalse(output.exists())
+        self.assertEqual(generator.calls, 0)
+
+    def test_falsy_custom_generator_is_retained(self) -> None:
+        class FalsyGenerator:
+            def __bool__(self) -> bool:
+                return False
+
+            def generate(self, section: Section) -> str:
+                return "Custom falsy prose."
+
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / "out"
+            paper = _paper(
+                sections=(Section("intro", "Introduction", outline="Intro."),)
+            )
+            PaperWriter(FalsyGenerator()).write(paper, output)
+            tex = (output / "paper.tex").read_text(encoding="utf-8")
+        self.assertIn("Custom falsy prose.", tex)
+
+    def test_invalid_paths_and_empty_manifest_raise_validation_error(self) -> None:
+        with self.assertRaises(PaperValidationError):
+            read_experiment_manifest([])
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            with self.assertRaises(PaperValidationError):
+                PaperWriter().write(_paper(), root / "..")
+
+            manifest = root / "manifest.json"
+            manifest.write_text(
+                json.dumps(
+                    {
+                        "name": "x",
+                        "artifacts": [
+                            {"path": "bad\u0000.png", "caption": "bad"}
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(PaperValidationError):
+                read_experiment_manifest(manifest)
+
+            loop = root / "loop.png"
+            loop.symlink_to(loop)
+            loop_manifest = root / "loop.json"
+            _write_manifest(
+                loop_manifest,
+                "loop",
+                [{"path": "loop.png", "caption": "loop"}],
+            )
+            with self.assertRaises(PaperValidationError):
+                read_experiment_manifest(loop_manifest)
+
+        unsafe = _paper(
+            figures=(Figure("f", Path("plots/fig_100%.png"), "Caption"),),
+            sections=(
+                Section("intro", "Introduction", body="Body.", figures=("f",)),
+            ),
+        )
+        with self.assertRaisesRegex(PaperValidationError, "not safe for LaTeX"):
+            render_latex(unsafe)
+
+
 if __name__ == "__main__":
     unittest.main()

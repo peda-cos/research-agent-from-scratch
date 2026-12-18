@@ -109,7 +109,9 @@ BibEntry(key, fields, entry_type="article")
 name-drop. `Section.id` and `Figure.id` must match
 `^[A-Za-z0-9][A-Za-z0-9.-]*$`; bibliography keys may additionally contain
 `_`, `:`, and `.`. These restrictions keep generated labels and BibTeX keys
-safe to emit.
+safe to emit. Section and figure paths emitted by direct `render_latex` calls
+must match the ASCII-safe path alphabet and contain no `..` component; the
+writer's own rewritten `figures/NN-<slug>.<ext>` paths always satisfy this.
 
 ### The render contract
 
@@ -133,12 +135,14 @@ exists.
 
 ### Escaping and prose markers
 
-All literal text is escaped in one pass before any marker is expanded. The
-escape table is `\` → `\textbackslash{}`, `&` → `\&`, `%` → `\%`,
+All literal text is escaped in one pass before any marker is expanded. The escape table is `\` → `\textbackslash{}`, `&` → `\&`, `%` → `\%`,
 `$` → `\$`, `#` → `\#`, `_` → `\_`, `{` → `\{`, `}` → `\}`,
-`~` → `\textasciitilde{}`, and `^` → `\textasciicircum{}`. Raw LaTeX in a
-title, author name, abstract, caption, section body, or bibliography field
-therefore appears as visible text instead of executing.
+`~` → `\textasciitilde{}`, and `^` → `\textasciicircum{}`. Bibliography field
+values use the same table except that literal braces become brace-balanced
+`\textbraceleft{}` and `\textbraceright{}`, because BibTeX does not treat
+`\{`/`\}` as escaped field delimiters. Raw LaTeX in a title, author name,
+abstract, caption, section body, or bibliography field therefore appears as
+visible text instead of executing or corrupting the `.bib` file.
 
 The only structured markup in prose is:
 
@@ -165,17 +169,23 @@ Additional structural checks prevent other broken contracts:
 - Section ids are unique and well formed; section titles are non-empty.
 - Figure ids are well formed; captions are non-empty; paths use `.png`, `.jpg`,
   `.jpeg`, or `.pdf`.
-- Bibliography keys are unique and well formed; entry types, field names, and
-  field value types are valid.
+- Bibliography keys are unique case-insensitively and well formed; field names
+  are unique case-insensitively and well formed; entry types and field value
+  types are valid. The reserved BibTeX types `comment`, `preamble`, and `string`
+  are rejected case-insensitively. Citation references are matched
+  case-insensitively against declared bibliography keys.
 - Every `Section.figures` id exists on the paper.
 - Every prose marker is declared by its section.
 
 `validate_paper` performs no filesystem access, so `render_latex` stays pure.
-`PaperWriter` checks that every figure source exists before staging any output.
+`PaperWriter` validates the skeleton before invoking the prose generator and
+validates the filled paper again afterwards, then checks that every figure
+source exists before staging any output.
 
 ### Figure injection
 
-An experiment manifest is JSON with a name and a list of artifacts:
+An experiment manifest is JSON with a name and a list of artifacts. At least one
+manifest path is required:
 
 ```json
 {
@@ -192,8 +202,10 @@ An experiment manifest is JSON with a name and a list of artifacts:
 Relative artifact paths resolve against the manifest file's directory. Figure
 ids are `<slug(name)>-<counter>`, with one counter starting at 1 across all
 supplied manifests. Slugs lowercase the name and collapse every run outside
-`[a-z0-9]` to `-`. Captions are stripped and must be non-empty. Malformed JSON,
-missing artifacts, and unsupported suffixes are `PaperValidationError`s.
+`[a-z0-9]` to `-`. Captions are stripped and must be non-empty. Malformed JSON (including invalid
+UTF-8, oversized integers, and deep nesting), missing artifacts, path
+resolution failures such as symlink loops or NUL bytes, and unsupported suffixes
+are `PaperValidationError`s.
 
 The writer copies each source into the output directory as
 `figures/NN-<slug>.<ext>` and rewrites the `Figure.path` to that relative POSIX
@@ -239,16 +251,23 @@ a critic can inspect it without parsing LaTeX.
 ### Atomic output
 
 `PaperWriter.write` stages every artifact in a sibling temporary directory,
-including copied figures. If the target already exists, it is renamed to a
-unique backup directory, the staged directory is renamed into place, and the
-backup is removed on success. If the final rename fails, the backup is restored
-and the exception propagates. A failed validation, missing figure, or write
-error therefore never leaves a half-written paper in the live directory.
+including copied figures. The final check and directory swap are serialized by
+an in-process lock plus an advisory `flock` on the output parent where available,
+and the output safety check is repeated inside that lock so files created while
+prose generation ran are not clobbered. If the target already exists, it is
+renamed to a unique backup directory, the staged directory is renamed into
+place, and the backup is removed on success. If the final rename fails, or a
+`BaseException` such as `KeyboardInterrupt` arrives after the old output moved,
+the backup is restored and the exception propagates. Cleanup failures are
+reported as `PaperValidationError` naming the leftover backup instead of being
+ignored. A failed validation, missing figure, or write error therefore never
+leaves a half-written paper in the live directory.
 
-Before doing any work, the writer refuses a symlink target, a non-directory
-target, or an existing directory containing anything outside
-`paper.tex`, `references.bib`, `manifest.json`, and `figures`. It will replace
-its own previous output but will not clobber unrelated user files.
+Before doing any work, the writer refuses an empty, `.`, or `..` output name, a
+symlink target, a non-directory target, or an existing directory containing
+anything outside `paper.tex`, `references.bib`, `manifest.json`, and `figures`.
+It will replace its own previous output but will not clobber unrelated user
+files.
 
 ## Design decisions
 
@@ -393,10 +412,10 @@ two sections. The three `\ref` commands cover two figures because
 - **Strict text escaping.** Raw LaTeX markup in prose, captions, or BibTeX
   fields is treated as literal text. This is deliberate, but it means authors
   cannot hand-write math or custom commands inside those slots.
-- **Exception-atomic, not power-loss-atomic.** The directory swap has no
-  `fsync`; a power loss during the two-rename window can leave the backup
-  directory on disk. The backup is recoverable but is not cleaned automatically
-  after a crash.
+- **Exception-atomic, not power-loss-atomic.** The directory swap and lock check
+  have no `fsync` for the output tree; a power loss during the two-rename window
+  can leave the backup directory on disk. The backup is recoverable but is not
+  cleaned automatically after a crash.
 - **Limited figure formats.** Only PNG, JPEG, and PDF paths are accepted. SVG
   and animated formats are rejected rather than silently emitted.
 - **Fixed bibliography style.** The writer emits `\bibliographystyle{plain}`.

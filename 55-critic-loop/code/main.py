@@ -11,7 +11,9 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import re
+import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -72,8 +74,12 @@ class Critique:
     reason: str
 
     def __post_init__(self) -> None:
-        if self.round < 1:
-            raise CritiqueError("critique round must be >= 1")
+        if (
+            isinstance(self.round, bool)
+            or not isinstance(self.round, int)
+            or self.round < 1
+        ):
+            raise CritiqueError("critique round must be an integer >= 1")
         if not self.reason.strip():
             raise CritiqueError("critique reason must be non-empty")
 
@@ -166,12 +172,20 @@ def _normalise_title(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", " ", text.casefold()).strip()
 
 
+def _section_id_error(sections: Sequence[Section]) -> str | None:
+    seen: set[str] = set()
+    for section in sections:
+        if not isinstance(section.id, str) or not section.id.strip():
+            return "section id must be non-empty"
+        if section.id in seen:
+            return f"duplicate section id: '{section.id}'"
+        seen.add(section.id)
+    return None
+
+
 def _find_section(paper: Paper, title: str) -> Section | None:
-    wanted = _normalise_title(title)
-    return next(
-        (section for section in paper.sections if _normalise_title(section.title) == wanted),
-        None,
-    )
+    index = _resolve_index(paper.sections, title)
+    return None if index is None else paper.sections[index]
 
 
 def _section_body_score(section: Section | None) -> float:
@@ -221,6 +235,11 @@ class DeterministicCritic:
     """Scores structural signals and proposes edits that move them upward."""
 
     def critique(self, draft: Paper, round: int) -> Critique:
+        section_error = _section_id_error(draft.sections)
+        if section_error is not None:
+            raise CritiqueError(section_error)
+        if not draft.sections:
+            raise CritiqueError("draft must contain at least one section")
         scores = _score_paper(draft)
         suggestions: list[Suggestion] = []
 
@@ -327,6 +346,9 @@ class DeterministicReviser:
     """Applies suggestions as targeted appends and structured evidence refs."""
 
     def revise(self, draft: Paper, suggestions: Sequence[Suggestion]) -> Paper:
+        section_error = _section_id_error(draft.sections)
+        if section_error is not None:
+            raise RevisionError(section_error)
         sections: list[Section] = list(draft.sections)
         originality_tag = draft.originality_tag
 
@@ -460,20 +482,33 @@ class CriticLoop:
     def __post_init__(self) -> None:
         if (
             isinstance(self.target_score, bool)
+            or not isinstance(self.target_score, (int, float))
             or not math.isfinite(float(self.target_score))
             or not 0.0 <= float(self.target_score) <= 10.0
         ):
-            raise CriticLoopError("target_score must be in [0, 10]")
+            raise CriticLoopError("target_score must be a finite number in [0, 10]")
         if (
             isinstance(self.plateau_epsilon, bool)
+            or not isinstance(self.plateau_epsilon, (int, float))
             or not math.isfinite(float(self.plateau_epsilon))
             or not 0.0 <= float(self.plateau_epsilon) <= 10.0
         ):
-            raise CriticLoopError("plateau_epsilon must be in [0, 10]")
-        if isinstance(self.max_rounds, bool) or self.max_rounds < 1:
-            raise CriticLoopError("max_rounds must be >= 1")
+            raise CriticLoopError(
+                "plateau_epsilon must be a finite number in [0, 10]"
+            )
+        if (
+            isinstance(self.max_rounds, bool)
+            or not isinstance(self.max_rounds, int)
+            or self.max_rounds < 1
+        ):
+            raise CriticLoopError("max_rounds must be an integer >= 1")
+        object.__setattr__(self, "target_score", float(self.target_score))
+        object.__setattr__(self, "plateau_epsilon", float(self.plateau_epsilon))
 
     def run(self, draft: Paper) -> LoopResult:
+        section_error = _section_id_error(draft.sections)
+        if section_error is not None:
+            raise CriticLoopError(section_error)
         previous_mean: float | None = None
         plateau_streak = 0
         current = draft
@@ -516,10 +551,8 @@ class CriticLoop:
                 TraceEvent(
                     round=round_number,
                     scores=critique.scores,
-                    mean_score=round(mean, 3),
-                    improvement=(
-                        None if improvement is None else round(improvement, 3)
-                    ),
+                    mean_score=mean,
+                    improvement=improvement,
                     suggestion_count=len(critique.suggestions),
                     verdict=verdict,
                 )
@@ -621,10 +654,25 @@ def trace_event_to_dict(event: TraceEvent) -> dict[str, object]:
 
 
 def write_json(path: Path, payload: Mapping[str, object]) -> None:
-    path.write_text(
-        json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
-        encoding="utf-8",
+    text = json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.tmp-",
+        dir=path.parent,
     )
+    temp_path = Path(temp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_path, path)
+    except BaseException:
+        try:
+            temp_path.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def _trace_payload(result: LoopResult, loop: CriticLoop) -> dict[str, object]:

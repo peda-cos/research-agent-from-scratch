@@ -10,6 +10,8 @@ import tempfile
 import unittest
 from collections.abc import Mapping, Sequence
 from pathlib import Path
+from typing import Any, cast
+from unittest import mock
 
 from code.main import (
     CLARITY_EDIT,
@@ -32,6 +34,7 @@ from code.main import (
     build_demo_paper,
     main,
     make_deterministic_critic_pair,
+    write_json,
 )
 
 
@@ -111,7 +114,7 @@ class ValidationTests(unittest.TestCase):
                 with self.assertRaisesRegex(CritiqueError, pattern):
                     Critique(scores, (), 1, "reason")  # type: ignore[arg-type]
 
-        with self.assertRaisesRegex(CritiqueError, "round must be >= 1"):
+        with self.assertRaisesRegex(CritiqueError, "round must be an integer >= 1"):
             Critique(_scores(5.0), (), 0, "reason")
         with self.assertRaisesRegex(CritiqueError, "reason must be non-empty"):
             Critique(_scores(5.0), (), 1, "   ")
@@ -405,6 +408,123 @@ class LoopTests(unittest.TestCase):
         self.assertEqual(dict(result.final_scores), dict(result.trace[-1].scores))
         self.assertIn(result.verdict, FINAL_VERDICTS)
         self.assertTrue(result.converged)
+
+
+class HardeningTests(unittest.TestCase):
+    def test_config_rejects_non_numeric_and_bool_values(self) -> None:
+        critic = ConstantCritic(_scores(5.0))
+        reviser = NoOpReviser()
+        bad_specs: list[dict[str, Any]] = [
+            {"target_score": "8"},
+            {"target_score": None},
+            {"target_score": True},
+            {"target_score": float("nan")},
+            {"plateau_epsilon": "0.1"},
+            {"plateau_epsilon": False},
+            {"plateau_epsilon": float("inf")},
+            {"max_rounds": 1.5},
+            {"max_rounds": True},
+            {"max_rounds": 0},
+        ]
+        for spec in bad_specs:
+            with self.subTest(**{k: repr(v) for k, v in spec.items()}):
+                with self.assertRaises(CriticLoopError):
+                    CriticLoop(critic, reviser, **cast(Any, spec))
+
+    def test_critique_round_rejects_nan_float_and_bool(self) -> None:
+        for value in (float("nan"), 1.5, True, 0):
+            with self.subTest(round=value):
+                with self.assertRaises(CritiqueError):
+                    Critique(_scores(5.0), (), cast(Any, value), "bad round")
+
+    def test_duplicate_or_empty_section_ids_raise_typed_errors(self) -> None:
+        duplicate = Paper(
+            "Title",
+            "Abstract",
+            (
+                Section("same", "First", body="One."),
+                Section("same", "Second", body="Two."),
+            ),
+        )
+        with self.assertRaisesRegex(CritiqueError, "duplicate section id"):
+            DeterministicCritic().critique(duplicate, 1)
+        with self.assertRaisesRegex(CriticLoopError, "duplicate section id"):
+            CriticLoop(DeterministicCritic(), DeterministicReviser()).run(duplicate)
+        with self.assertRaisesRegex(RevisionError, "duplicate section id"):
+            DeterministicReviser().revise(
+                duplicate,
+                (Suggestion("clarity", "same", CLARITY_EDIT),),
+            )
+        empty = Paper("Title", "Abstract", (Section("  ", "Blank", body="Text."),))
+        with self.assertRaisesRegex(CritiqueError, "section id"):
+            DeterministicCritic().critique(empty, 1)
+
+    def test_critic_and_reviser_resolve_section_id_before_title(self) -> None:
+        paper = Paper(
+            "Title",
+            "Abstract",
+            (Section("Related Work", "Background", body="Short."),),
+        )
+        critique = DeterministicCritic().critique(paper, 1)
+        self.assertGreater(critique.scores["related_work"], 0.0)
+        related = [
+            suggestion
+            for suggestion in critique.suggestions
+            if suggestion.dimension == "related_work"
+        ]
+        self.assertTrue(related)
+        self.assertEqual(related[0].target, "Related Work")
+        revised = DeterministicReviser().revise(paper, related)
+        self.assertEqual(len(revised.sections), 1)
+        self.assertEqual(revised.sections[0].id, "Related Work")
+        self.assertIn(RELATED_EDIT, revised.sections[0].body)
+
+    def test_empty_draft_raises_critique_error(self) -> None:
+        with self.assertRaisesRegex(CritiqueError, "at least one section"):
+            DeterministicCritic().critique(Paper("Title", "Abstract", ()), 1)
+
+    def test_raw_improvement_drives_plateau_and_trace_json(self) -> None:
+        critic = ScriptedCritic(
+            [_scores(5.0), _scores(5.0996), _scores(5.1992)]
+        )
+        loop = CriticLoop(
+            critic,
+            NoOpReviser(),
+            plateau_epsilon=0.1,
+            max_rounds=3,
+        )
+        result = loop.run(build_demo_paper())
+        expected = 5.0996 - 5.0
+        self.assertEqual(result.verdict, "plateau")
+        self.assertEqual(result.trace[1].improvement, expected)
+        self.assertNotEqual(result.trace[1].improvement, round(expected, 3))
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "trace.json"
+            payload: dict[str, object] = {
+                "trace": [
+                    {
+                        "round": event.round,
+                        "improvement": event.improvement,
+                    }
+                    for event in result.trace
+                ]
+            }
+            write_json(path, payload)
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(loaded["trace"][1]["improvement"], expected)
+
+    def test_interrupted_atomic_write_leaves_previous_target(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            target = root / "trace.json"
+            target.write_text("previous\n", encoding="utf-8")
+            with mock.patch(
+                "code.main.os.replace", side_effect=OSError("swap failed")
+            ):
+                with self.assertRaisesRegex(OSError, "swap failed"):
+                    write_json(target, {"verdict": "new"})
+            self.assertEqual(target.read_text(encoding="utf-8"), "previous\n")
+            self.assertEqual([entry.name for entry in root.iterdir()], ["trace.json"])
 
 
 class CliTests(unittest.TestCase):

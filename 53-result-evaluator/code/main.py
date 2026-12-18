@@ -136,6 +136,50 @@ def _beta_continued_fraction(a: float, b: float, x: float) -> float:
     raise RuntimeError("incomplete beta continued fraction did not converge")
 
 
+def _log_gamma_ratio_large(a: float, b: float) -> float:
+    """Return log(Gamma(a + b) / Gamma(a)) for large a and small b."""
+
+    ratio = b / a
+    correction = -b / (12.0 * a * (a + b))
+    return (
+        b * math.log(a)
+        + (a + b - 0.5) * math.log1p(ratio)
+        - b
+        + correction
+    )
+
+
+def _log_beta(a: float, b: float) -> float:
+    if a >= 1.0e6 and b <= a * 1.0e-3:
+        return math.lgamma(b) - _log_gamma_ratio_large(a, b)
+    if b >= 1.0e6 and a <= b * 1.0e-3:
+        return math.lgamma(a) - _log_gamma_ratio_large(b, a)
+    return math.lgamma(a) + math.lgamma(b) - math.lgamma(a + b)
+
+
+def _regularized_incomplete_beta_xy(
+    a: float, b: float, x: float, y: float
+) -> float:
+    if x <= 0.0:
+        return 0.0
+    if y <= 0.0:
+        return 1.0
+    log_x = math.log1p(-y) if x >= 0.5 else math.log(x)
+    log_y = math.log1p(-x) if y >= 0.5 else math.log(y)
+    log_front = -_log_beta(a, b) + a * log_x + b * log_y
+    try:
+        front = math.exp(log_front)
+    except OverflowError as exc:
+        raise RuntimeError("incomplete beta front overflowed") from exc
+    if x < (a + 1.0) / (a + b + 2.0):
+        value = front * _beta_continued_fraction(a, b, x) / a
+    else:
+        value = 1.0 - front * _beta_continued_fraction(b, a, y) / b
+    if not math.isfinite(value):
+        raise RuntimeError("incomplete beta evaluation produced a non-finite value")
+    return min(1.0, max(0.0, value))
+
+
 def regularized_incomplete_beta(a: float, b: float, x: float) -> float:
     """Return the regularised incomplete beta function I_x(a, b)."""
 
@@ -147,20 +191,7 @@ def regularized_incomplete_beta(a: float, b: float, x: float) -> float:
         return 0.0
     if x == 1.0:
         return 1.0
-
-    log_front = (
-        math.lgamma(a + b)
-        - math.lgamma(a)
-        - math.lgamma(b)
-        + a * math.log(x)
-        + b * math.log1p(-x)
-    )
-    front = math.exp(log_front)
-    if x < (a + 1.0) / (a + b + 2.0):
-        value = front * _beta_continued_fraction(a, b, x) / a
-    else:
-        value = 1.0 - front * _beta_continued_fraction(b, a, 1.0 - x) / b
-    return min(1.0, max(0.0, value))
+    return _regularized_incomplete_beta_xy(a, b, x, 1.0 - x)
 
 
 def two_sided_p(t_stat: float, df: float) -> float:
@@ -170,8 +201,18 @@ def two_sided_p(t_stat: float, df: float) -> float:
         raise ValueError("t_stat must not be NaN and df must be positive and finite")
     if math.isinf(t_stat):
         return 0.0
-    x = df / (df + t_stat * t_stat)
-    return regularized_incomplete_beta(df / 2.0, 0.5, x)
+    if t_stat == 0.0:
+        return 1.0
+    r = abs(t_stat) / math.sqrt(df)
+    if r > 1.0:
+        inverse = 1.0 / r
+        x = inverse * inverse / (1.0 + inverse * inverse)
+        y = 1.0 / (1.0 + inverse * inverse)
+    else:
+        r_squared = r * r
+        x = 1.0 / (1.0 + r_squared)
+        y = r_squared * x
+    return _regularized_incomplete_beta_xy(df / 2.0, 0.5, x, y)
 
 
 def paired_t_test(
@@ -184,23 +225,39 @@ def paired_t_test(
         raise ValueError("candidate and baseline must have the same length")
 
     n = len(candidate)
-    diffs = [float(c) - float(b) for c, b in zip(candidate, baseline)]
-    if not all(math.isfinite(diff) for diff in diffs):
-        raise ValueError("candidate and baseline values must be finite")
+    diffs: list[float] = []
+    for c, b in zip(candidate, baseline):
+        try:
+            diff = float(c) - float(b)
+        except (OverflowError, ValueError) as exc:
+            raise ValueError("candidate and baseline values must be finite") from exc
+        if not math.isfinite(diff):
+            raise ValueError("candidate and baseline values must be finite")
+        diffs.append(diff)
     if n < 2:
         return None, None
 
-    mean = math.fsum(diffs) / n
-    variance = math.fsum((diff - mean) ** 2 for diff in diffs) / (n - 1)
-    standard_error = math.sqrt(variance / n)
-
-    if standard_error == 0.0:
-        if mean == 0.0:
+    first = diffs[0]
+    if all(diff == first for diff in diffs[1:]):
+        if first == 0.0:
             return 0.0, 1.0
-        return math.copysign(math.inf, mean), 0.0
+        return math.copysign(math.inf, first), 0.0
 
-    t_stat = mean / standard_error
-    return t_stat, two_sided_p(t_stat, n - 1)
+    max_abs = max(abs(diff) for diff in diffs)
+    normalized = [diff / max_abs for diff in diffs]
+    mean_norm = math.fsum(normalized) / n
+    deviation_sq = math.fsum((value - mean_norm) ** 2 for value in normalized)
+    standard_error_norm = math.sqrt(deviation_sq / (n - 1) / n)
+    if standard_error_norm == 0.0:
+        if mean_norm == 0.0:
+            return 0.0, 1.0
+        return math.copysign(math.inf, mean_norm), 0.0
+
+    t_stat = mean_norm / standard_error_norm
+    p_value = two_sided_p(t_stat, n - 1)
+    if not math.isfinite(p_value) or not 0.0 <= p_value <= 1.0:
+        raise ValueError("paired t test produced an invalid p-value")
+    return t_stat, p_value
 
 
 def relative_improvement(
@@ -210,14 +267,27 @@ def relative_improvement(
 ) -> float:
     """Return signed relative improvement in the metric's preferred direction."""
 
+    if direction not in (HIGHER, LOWER):
+        raise ValueError(f"unknown direction: {direction!r}")
     if not (math.isfinite(candidate_mean) and math.isfinite(baseline_mean)):
         raise ValueError("candidate and baseline means must be finite")
     if baseline_mean == 0.0:
         raise ValueError("baseline mean is zero; relative improvement is undefined")
 
     if direction == HIGHER:
-        return (candidate_mean - baseline_mean) / abs(baseline_mean)
-    return (baseline_mean - candidate_mean) / abs(baseline_mean)
+        ratio = (candidate_mean - baseline_mean) / abs(baseline_mean)
+    else:
+        ratio = (baseline_mean - candidate_mean) / abs(baseline_mean)
+    if not math.isfinite(ratio):
+        raise ValueError("relative improvement is non-finite")
+    return ratio
+
+
+def _scaled_mean(values: Sequence[float]) -> float:
+    scale = max(abs(value) for value in values)
+    if scale == 0.0:
+        return 0.0
+    return scale * (math.fsum(value / scale for value in values) / len(values))
 
 
 def _format_p(value: float | None) -> str:
@@ -266,18 +336,22 @@ class Evaluator:
             return self._failed_verdict(hypothesis_id, metric_spec, str(exc))
 
         n = len(candidate_values)
-        candidate_mean = math.fsum(candidate_values) / n
-        baseline_mean = math.fsum(baseline_values) / n
         try:
+            candidate_mean = _scaled_mean(candidate_values)
+            baseline_mean = _scaled_mean(baseline_values)
             improvement = relative_improvement(
                 candidate_mean,
                 baseline_mean,
                 metric_spec.direction,
             )
-        except ValueError as exc:
+            _, p_value = paired_t_test(candidate_values, baseline_values)
+            if p_value is not None and (
+                not math.isfinite(p_value) or not 0.0 <= p_value <= 1.0
+            ):
+                raise ValueError("paired t test produced an invalid p-value")
+        except (ValueError, OverflowError, ZeroDivisionError) as exc:
             return self._failed_verdict(hypothesis_id, metric_spec, str(exc))
 
-        _, p_value = paired_t_test(candidate_values, baseline_values)
         verdict_label = self._decide(improvement, p_value)
         rationale = self._rationale(
             metric_spec,
@@ -309,11 +383,15 @@ class Evaluator:
     ) -> VerdictLabel:
         if abs(improvement) < self.improvement_threshold:
             return "noise"
+        if improvement == 0.0:
+            return "noise"
         if p_value is None or p_value > self.significance_threshold:
             return "noise"
         if improvement > 0.0:
             return "improved"
-        return "regressed"
+        if improvement < 0.0:
+            return "regressed"
+        return "noise"
 
     def _rationale(
         self,
@@ -341,6 +419,11 @@ class Evaluator:
                 f"{metric_spec.name} changed by {magnitude:.2%}, below the "
                 f"{self.improvement_threshold:.2%} improvement threshold "
                 f"(p={p_text}, n={n})."
+            )
+        if improvement == 0.0:
+            return (
+                f"{metric_spec.name} showed no change (0.00%, "
+                f"p={p_text}, n={n})."
             )
         if p_value is None:
             seed_word = "seed" if n == 1 else "seeds"
